@@ -4,9 +4,12 @@ CFLAGS ?= -std=c11 -Wall -Wextra -Wpedantic -O2
 
 PROGRAMS = scheduler worker client
 COMMON_OBJECTS = build/common/cli.o build/common/protocol.o build/common/connection.o
-OBJECTS = $(COMMON_OBJECTS) $(foreach program,$(PROGRAMS),build/$(program)/main.o)
+SCHEDULER_OBJECTS = build/scheduler/jobs.o build/scheduler/queue.o
+OBJECTS = $(COMMON_OBJECTS) $(SCHEDULER_OBJECTS) $(foreach program,$(PROGRAMS),build/$(program)/main.o)
 TEST_BINARY = build/tests/test_transport
 TEST_OBJECT = build/tests/test_transport.o
+QUEUE_TEST_BINARY = build/tests/test_queue
+QUEUE_TEST_OBJECT = build/tests/test_queue.o
 
 .PHONY: all clean test
 all: $(PROGRAMS)
@@ -25,10 +28,18 @@ $(TEST_OBJECT): tests/test_transport.c
 $(TEST_BINARY): $(TEST_OBJECT) build/common/protocol.o build/common/connection.o
 	$(CC) $(CFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
-test: $(TEST_BINARY)
+$(QUEUE_TEST_OBJECT): tests/test_queue.c
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c $< -o $@
+
+$(QUEUE_TEST_BINARY): $(QUEUE_TEST_OBJECT) $(SCHEDULER_OBJECTS)
+	$(CC) $(CFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
+
+test: $(TEST_BINARY) $(QUEUE_TEST_BINARY)
 	./$(TEST_BINARY)
+	./$(QUEUE_TEST_BINARY)
 
 clean:
 	rm -rf build $(PROGRAMS)
 
--include $(OBJECTS:.o=.d) $(TEST_OBJECT:.o=.d)
+-include $(OBJECTS:.o=.d) $(TEST_OBJECT:.o=.d) $(QUEUE_TEST_OBJECT:.o=.d)
