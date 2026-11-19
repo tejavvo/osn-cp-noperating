@@ -6,7 +6,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 static void usage(const char *program) {
@@ -34,6 +33,20 @@ static void printoutput(const char *directory) {
     fclose(file);
 }
 
+static const char *reasonname(enum finish_reason reason) {
+    switch (reason) {
+    case FINISH_EXITED: return "EXITED";
+    case FINISH_SIGNALLED: return "SIGNALLED";
+    case FINISH_TIMEOUT: return "TIMEOUT";
+    case FINISH_MEMORY_LIMIT: return "MEMORY_LIMIT";
+    case FINISH_CANCELLED: return "CANCELLED";
+    case FINISH_PREEMPTED: return "PREEMPTED";
+    case FINISH_MIGRATED: return "MIGRATED";
+    case FINISH_START_ERROR: return "START_ERROR";
+    }
+    return "UNKNOWN";
+}
+
 static int runlocal(const char *command) {
     char directory[RUN_DIRECTORY_BYTES];
     if (runprepare(1, directory, sizeof directory) != 0) {
@@ -42,18 +55,19 @@ static int runlocal(const char *command) {
 
     printf("[WORKER] running %s locally in %s\n", command, directory);
 
-    int status = runcommand(directory, command);
-    if (status >= 0) {
-        if (WIFEXITED(status)) {
-            printf("[WORKER] %s exited with code %d\n", command, WEXITSTATUS(status));
-        } else if (WIFSIGNALED(status)) {
-            printf("[WORKER] %s was killed by signal %d\n", command, WTERMSIG(status));
-        }
-        printoutput(directory);
+    run_result_t result;
+    if (runcommand(directory, command, &result) != 0) {
+        printf("[WORKER] %s could not be started\n", command);
+        runcleanup(directory);
+        return EXIT_FAILURE;
     }
 
+    const char *state = result.reason == FINISH_EXITED && result.exit_code == 0 ? "COMPLETED" : "FAILED";
+    printf("[WORKER] %s %s. reason: %s, exit code: %d, signal: %d. %s\n", command, state, reasonname(result.reason), result.exit_code, result.signal_number, result.detail);
+    printoutput(directory);
+
     runcleanup(directory);
-    return status < 0 ? EXIT_FAILURE : EXIT_SUCCESS;
+    return EXIT_SUCCESS;
 }
 
 static void clampcapacity(struct resources *capacity) {
