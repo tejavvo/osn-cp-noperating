@@ -1,14 +1,33 @@
 #include "common/cli.h"
 #include "common/protocol.h"
+#include "worker/runner.h"
 
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static void usage(const char *program) {
     fprintf(stderr, "usage: %s [<scheduler_ip> <scheduler_port>] -cores <num> -ram <MB> [-gpu <num>] [-discovery-port <port>]\n", program);
+    fprintf(stderr, "       %s -local <command>\n", program);
+}
+
+static int runlocal(const char *command) {
+    printf("[WORKER] running %s locally\n", command);
+
+    int status = runcommand(command);
+    if (status < 0) {
+        return EXIT_FAILURE;
+    }
+
+    if (WIFEXITED(status)) {
+        printf("[WORKER] %s exited with code %d\n", command, WEXITSTATUS(status));
+    } else if (WIFSIGNALED(status)) {
+        printf("[WORKER] %s was killed by signal %d\n", command, WTERMSIG(status));
+    }
+    return EXIT_SUCCESS;
 }
 
 static void clampcapacity(struct resources *capacity) {
@@ -48,6 +67,10 @@ int main(int argc, char **argv) {
     bool have_cores = false, have_ram = false, have_gpu = false;
     bool have_discovery_port = false;
     int i = 1;
+
+    if (argc == 3 && strcmp(argv[1], "-local") == 0) {
+        return runlocal(argv[2]);
+    }
 
     if (i < argc && argv[i][0] != '-') {
         if (i + 1 >= argc || !cli_valid_ipv4(argv[i]) || !cli_parse_port(argv[i + 1], &fallback_port)) {

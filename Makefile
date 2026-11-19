@@ -5,7 +5,9 @@ CFLAGS ?= -std=c11 -Wall -Wextra -Wpedantic -O2
 PROGRAMS = scheduler worker client
 COMMON_OBJECTS = build/common/cli.o build/common/protocol.o build/common/connection.o
 SCHEDULER_OBJECTS = build/scheduler/jobs.o build/scheduler/queue.o
-OBJECTS = $(COMMON_OBJECTS) $(SCHEDULER_OBJECTS) $(foreach program,$(PROGRAMS),build/$(program)/main.o)
+WORKER_OBJECTS = build/worker/runner.o
+
+OBJECTS = $(COMMON_OBJECTS) $(SCHEDULER_OBJECTS) $(WORKER_OBJECTS) $(foreach program,$(PROGRAMS),build/$(program)/main.o)
 TEST_BINARY = build/tests/test_transport
 TEST_OBJECT = build/tests/test_transport.o
 QUEUE_TEST_BINARY = build/tests/test_queue
@@ -16,6 +18,8 @@ all: $(PROGRAMS)
 
 $(PROGRAMS): %: build/%/main.o $(COMMON_OBJECTS)
 	$(CC) $(CFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
+
+worker: $(WORKER_OBJECTS)
 
 build/%.o: src/%.c
 	@mkdir -p $(@D)
