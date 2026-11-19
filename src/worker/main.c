@@ -14,20 +14,46 @@ static void usage(const char *program) {
     fprintf(stderr, "       %s -local <command>\n", program);
 }
 
-static int runlocal(const char *command) {
-    printf("[WORKER] running %s locally\n", command);
+static void printoutput(const char *directory) {
+    char path[RUN_DIRECTORY_BYTES + sizeof RUN_OUTPUT_NAME + 1];
+    snprintf(path, sizeof path, "%s/%s", directory, RUN_OUTPUT_NAME);
 
-    int status = runcommand(command);
-    if (status < 0) {
+    FILE *file = fopen(path, "r");
+    if (file == NULL) {
+        printf("[WORKER] could not open %s\n", path);
+        return;
+    }
+
+    printf("----- %s -----\n", path);
+    char buffer[4096];
+    size_t read_count;
+    while ((read_count = fread(buffer, 1, sizeof buffer, file)) > 0) {
+        fwrite(buffer, 1, read_count, stdout);
+    }
+    printf("----- end of %s -----\n", path);
+    fclose(file);
+}
+
+static int runlocal(const char *command) {
+    char directory[RUN_DIRECTORY_BYTES];
+    if (runprepare(1, directory, sizeof directory) != 0) {
         return EXIT_FAILURE;
     }
 
-    if (WIFEXITED(status)) {
-        printf("[WORKER] %s exited with code %d\n", command, WEXITSTATUS(status));
-    } else if (WIFSIGNALED(status)) {
-        printf("[WORKER] %s was killed by signal %d\n", command, WTERMSIG(status));
+    printf("[WORKER] running %s locally in %s\n", command, directory);
+
+    int status = runcommand(directory, command);
+    if (status >= 0) {
+        if (WIFEXITED(status)) {
+            printf("[WORKER] %s exited with code %d\n", command, WEXITSTATUS(status));
+        } else if (WIFSIGNALED(status)) {
+            printf("[WORKER] %s was killed by signal %d\n", command, WTERMSIG(status));
+        }
+        printoutput(directory);
     }
-    return EXIT_SUCCESS;
+
+    runcleanup(directory);
+    return status < 0 ? EXIT_FAILURE : EXIT_SUCCESS;
 }
 
 static void clampcapacity(struct resources *capacity) {
