@@ -11,6 +11,17 @@ struct job_table {
     uint64_t next_seq;
 };
 
+bool job_spec_valid(const struct job_spec *spec)
+{
+    return spec != NULL &&
+           memchr(spec->command, '\0', sizeof(spec->command)) != NULL &&
+           spec->command[0] != '\0' && spec->resources.cores > 0 &&
+           spec->resources.ram_mb > 0 && spec->time_sec > 0 &&
+           spec->priority >= 1 && spec->priority <= 3 &&
+           spec->dependency_count <= CLUSTER_MAX_DEPENDENCIES &&
+           (spec->dependency_count == 0 || spec->dependencies != NULL);
+}
+
 struct job_table *job_table_create(void)
 {
     struct job_table *table = calloc(1, sizeof(*table));
@@ -46,10 +57,13 @@ struct job *job_table_add(struct job_table *table, const char *owner,
     struct job *job;
 
     if (table == NULL || owner == NULL || spec == NULL ||
-        (state != JOB_QUEUED && state != JOB_WAITING) ||
-        strlen(owner) > CLUSTER_MAX_USERNAME_BYTES ||
-        (spec->dependency_count > 0 && spec->dependencies == NULL)) {
+        (state != JOB_QUEUED && state != JOB_WAITING) || owner[0] == '\0' ||
+        strlen(owner) > CLUSTER_MAX_USERNAME_BYTES || !job_spec_valid(spec)) {
         errno = EINVAL;
+        return NULL;
+    }
+    if (table->count > UINT32_MAX - CLUSTER_FIRST_JOB_ID) { /* IDs exhausted. */
+        errno = EOVERFLOW;
         return NULL;
     }
     if (table->count == table->capacity) {
@@ -78,6 +92,7 @@ struct job *job_table_add(struct job_table *table, const char *owner,
     }
     job->id = CLUSTER_FIRST_JOB_ID + (uint32_t)table->count;
     job->submit_seq = table->next_seq++;
+    job->attempt = 1;
     strcpy(job->owner, owner);
     job->state = state;
     if (state == JOB_QUEUED)
@@ -101,6 +116,8 @@ size_t job_table_count(const struct job_table *table)
 
 void job_enter_queued(struct job *job, uint64_t now_ms)
 {
+    if (job->state == JOB_QUEUED) /* Already accruing; keep the current stint. */
+        return;
     job->state = JOB_QUEUED;
     job->queued_since_ms = now_ms;
 }

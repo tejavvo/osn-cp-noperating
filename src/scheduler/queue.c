@@ -24,10 +24,25 @@ void job_queue_destroy(struct job_queue *queue)
     free(queue);
 }
 
+static int contains(const struct job_queue *queue, const struct job *job)
+{
+    for (size_t i = 0; i < queue->admission_count; i++)
+        if (queue->admission[i] == job)
+            return 1;
+    for (size_t i = 0; i < queue->backlog_count; i++)
+        if (queue->backlog[i] == job)
+            return 1;
+    return 0;
+}
+
 int job_queue_admit(struct job_queue *queue, struct job *job)
 {
     if (queue == NULL || job == NULL) {
         errno = EINVAL;
+        return -1;
+    }
+    if (contains(queue, job)) {
+        errno = EEXIST;
         return -1;
     }
     if (queue->admission_count >= CLUSTER_QUEUE_CAPACITY ||
@@ -59,6 +74,10 @@ int job_queue_requeue(struct job_queue *queue, struct job *job)
 {
     if (queue == NULL || job == NULL) {
         errno = EINVAL;
+        return -1;
+    }
+    if (contains(queue, job)) {
+        errno = EEXIST;
         return -1;
     }
     /* Keep arrival order: only skip the backlog when it is empty. */
@@ -154,8 +173,14 @@ size_t job_queue_order(const struct job_queue *queue,
             count++;
             continue;
         }
-        if (count >= max)
+        if (max == 0)
             break;
+        if (count == max) {
+            /* Buffer full: keep only the best max jobs seen so far. */
+            if (!goes_first(job, out[max - 1], algorithm, now_ms))
+                continue;
+            count--;
+        }
         /* Insertion sort keeps the queue (at most ~2K entries) ordered. */
         for (pos = count; pos > 0 && goes_first(job, out[pos - 1], algorithm, now_ms);
              pos--)

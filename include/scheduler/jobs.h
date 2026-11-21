@@ -1,6 +1,7 @@
 #ifndef SCHEDULER_JOBS_H
 #define SCHEDULER_JOBS_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -18,7 +19,7 @@ struct job {
     uint64_t submit_seq;      /* Original submission order; never changes. */
     enum job_state state;
     uint32_t worker_id;       /* 0 while unassigned. */
-    uint32_t attempt;         /* Attempts that started running. */
+    uint32_t attempt;         /* Starts at 1; grows only on worker-failure retry. */
     uint32_t run_id;          /* Identifies the current dispatch of this job. */
     int dispatch_pending;     /* Resources reserved, not yet RUNNING. */
     uint64_t queued_wait_ms;  /* Cumulative time spent QUEUED before this stint. */
@@ -35,9 +36,15 @@ struct job_table;
 struct job_table *job_table_create(void);
 void job_table_destroy(struct job_table *table);
 
+/* Rules every stored spec meets: a nonempty NUL-terminated command, positive
+ * cores, RAM and time, priority 1..3, and a bounded dependency list.
+ */
+bool job_spec_valid(const struct job_spec *spec);
+
 /* Copies the spec (including dependencies), assigns the next job ID and
  * submission sequence, and leaves the job in the given initial state (QUEUED or
- * WAITING) at time now_ms. Returns NULL with errno set on failure.
+ * WAITING) at time now_ms. Returns NULL with errno set on failure: EINVAL for
+ * an empty or long owner or an invalid spec, EOVERFLOW when IDs run out.
  */
 struct job *job_table_add(struct job_table *table, const char *owner,
                           const struct job_spec *spec, enum job_state state,
@@ -45,7 +52,9 @@ struct job *job_table_add(struct job_table *table, const char *owner,
 struct job *job_table_find(struct job_table *table, uint32_t id);
 size_t job_table_count(const struct job_table *table);
 
-/* Queued-wait bookkeeping. Wait accrues only while QUEUED, across requeues. */
+/* Queued-wait bookkeeping. Wait accrues only while QUEUED, across requeues.
+ * Entering QUEUED again while already QUEUED keeps the current stint.
+ */
 void job_enter_queued(struct job *job, uint64_t now_ms);
 void job_leave_queued(struct job *job, uint64_t now_ms);
 uint64_t job_queued_wait_ms(const struct job *job, uint64_t now_ms);

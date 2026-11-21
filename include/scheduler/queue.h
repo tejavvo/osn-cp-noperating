@@ -17,13 +17,14 @@ void job_queue_destroy(struct job_queue *queue);
 
 /* Admit a new submission. Fails with -1/EAGAIN (QUEUE_FULL) when the admission
  * queue holds CLUSTER_QUEUE_CAPACITY entries or the recovery backlog is
- * nonempty. Never blocks. The queue is unchanged on failure.
+ * nonempty. Never blocks. The queue is unchanged on failure. A job that is
+ * already queued fails with EEXIST, here and in job_queue_requeue().
  */
 int job_queue_admit(struct job_queue *queue, struct job *job);
 
 /* Put an already accepted job back. Never drops it: when the admission queue is
  * full it goes to the recovery backlog and moves in as space frees up.
- * Returns 0, or -1/ENOMEM.
+ * Returns 0, or -1 with errno ENOMEM or EEXIST.
  */
 int job_queue_requeue(struct job_queue *queue, struct job *job);
 
@@ -38,7 +39,8 @@ size_t job_queue_backlog(const struct job_queue *queue);
 /* Fill out with the QUEUED jobs without dispatch reservations in try order and
  * return the count (at most max). FIFO: submission sequence. PRIORITY:
  * effective priority, then submission sequence. Admission and backlog entries
- * are merged. out may be NULL to count only.
+ * are merged. When more than max jobs are eligible, the best max are returned.
+ * out may be NULL to count only (max is then ignored).
  */
 size_t job_queue_order(const struct job_queue *queue,
                        enum scheduling_algorithm algorithm, uint64_t now_ms,
