@@ -94,9 +94,10 @@ struct job *job_table_add(struct job_table *table, const char *owner,
     job->submit_seq = table->next_seq++;
     job->attempt = 1;
     strcpy(job->owner, owner);
-    job->state = state;
     if (state == JOB_QUEUED)
-        job_enter_queued(job, now_ms);
+        job_enter_queued(job, now_ms); /* Sets the state and starts the stint. */
+    else
+        job->state = state;
     table->jobs[table->count++] = job;
     return job;
 }

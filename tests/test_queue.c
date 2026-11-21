@@ -203,6 +203,29 @@ static void test_spec_validation(void)
     job_table_destroy(table);
 }
 
+static void test_aging_with_real_clock(void)
+{
+    /* Monotonic clocks are large (uptime in ms); a new job has waited 0 ms. */
+    const uint64_t base = UINT64_C(5000000000);
+    struct job_table *table = job_table_create();
+    struct job_queue *queue = job_queue_create();
+    struct job *old_low = add(table, queue, 3, base);
+    struct job *new_high = add(table, queue, 1, base + 5000);
+    struct job *out[2];
+
+    CHECK(old_low->queued_since_ms == base);
+    CHECK(job_queued_wait_ms(old_low, base) == 0);
+    CHECK(job_effective_priority(old_low, base) == 3);
+    CHECK(job_effective_priority(old_low, base + 9999) == 3);
+    CHECK(job_effective_priority(old_low, base + 10000) == 2);
+    CHECK(job_queue_order(queue, SCHEDULING_PRIORITY, base + 6000, out, 2) == 2);
+    CHECK(out[0] == new_high && out[1] == old_low);
+    CHECK(job_queue_order(queue, SCHEDULING_PRIORITY, base + 20000, out, 2) == 2);
+    CHECK(out[0] == old_low); /* Aged to 1 and older. */
+    job_queue_destroy(queue);
+    job_table_destroy(table);
+}
+
 static void test_reenter_keeps_wait(void)
 {
     struct job_table *table = job_table_create();
@@ -365,6 +388,7 @@ int main(void)
     test_order_truncation();
     test_spec_validation();
     test_reenter_keeps_wait();
+    test_aging_with_real_clock();
     test_wait_accumulates();
     test_output_retention();
     test_output_edges();
