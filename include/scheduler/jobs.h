@@ -22,6 +22,7 @@ struct job {
     uint32_t attempt;         /* Starts at 1; grows only on worker-failure retry. */
     uint32_t run_id;          /* Identifies the current dispatch of this job. */
     int dispatch_pending;     /* Resources reserved, not yet RUNNING. */
+    int reserved;             /* Holds resources on worker_id for run_id. */
     uint64_t queued_wait_ms;  /* Cumulative time spent QUEUED before this stint. */
     uint64_t queued_since_ms; /* Start of the current QUEUED stint. */
     uint8_t *output;          /* Last CLUSTER_RETAINED_OUTPUT_BYTES of output. */
