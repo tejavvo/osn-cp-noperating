@@ -6,9 +6,10 @@ PROGRAMS = scheduler worker client
 COMMON_OBJECTS = build/common/cli.o build/common/protocol.o build/common/connection.o
 SCHEDULER_OBJECTS = build/scheduler/jobs.o build/scheduler/queue.o build/scheduler/workers.o \
                     build/scheduler/scheduling.o
+SERVER_OBJECTS = build/scheduler/session.o
 WORKER_OBJECTS = build/worker/runner.o
 
-OBJECTS = $(COMMON_OBJECTS) $(SCHEDULER_OBJECTS) $(WORKER_OBJECTS) $(foreach program,$(PROGRAMS),build/$(program)/main.o)
+OBJECTS = $(COMMON_OBJECTS) $(SCHEDULER_OBJECTS) $(SERVER_OBJECTS) $(WORKER_OBJECTS) $(foreach program,$(PROGRAMS),build/$(program)/main.o)
 TEST_BINARY = build/tests/test_transport
 TEST_OBJECT = build/tests/test_transport.o
 QUEUE_TEST_BINARY = build/tests/test_queue
@@ -17,6 +18,8 @@ WORKERS_TEST_BINARY = build/tests/test_workers
 WORKERS_TEST_OBJECT = build/tests/test_workers.o
 SCHEDULING_TEST_BINARY = build/tests/test_scheduling
 SCHEDULING_TEST_OBJECT = build/tests/test_scheduling.o
+SESSION_TEST_BINARY = build/tests/test_session
+SESSION_TEST_OBJECT = build/tests/test_session.o
 
 .PHONY: all clean test
 all: $(PROGRAMS)
@@ -58,14 +61,25 @@ $(SCHEDULING_TEST_OBJECT): tests/test_scheduling.c
 $(SCHEDULING_TEST_BINARY): $(SCHEDULING_TEST_OBJECT) $(SCHEDULER_OBJECTS)
 	$(CC) $(CFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
-test: $(TEST_BINARY) $(QUEUE_TEST_BINARY) $(WORKERS_TEST_BINARY) $(SCHEDULING_TEST_BINARY)
+$(SESSION_TEST_OBJECT): tests/test_session.c
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c $< -o $@
+
+$(SESSION_TEST_BINARY): $(SESSION_TEST_OBJECT) $(SERVER_OBJECTS) build/common/protocol.o \
+                        build/common/connection.o
+	$(CC) $(CFLAGS) $(LDFLAGS) $^ $(LDLIBS) -pthread -o $@
+
+test: $(TEST_BINARY) $(QUEUE_TEST_BINARY) $(WORKERS_TEST_BINARY) $(SCHEDULING_TEST_BINARY) \
+      $(SESSION_TEST_BINARY)
 	./$(TEST_BINARY)
 	./$(QUEUE_TEST_BINARY)
 	./$(WORKERS_TEST_BINARY)
 	./$(SCHEDULING_TEST_BINARY)
+	./$(SESSION_TEST_BINARY)
 
 clean:
 	rm -rf build $(PROGRAMS)
 
 -include $(OBJECTS:.o=.d) $(TEST_OBJECT:.o=.d) $(QUEUE_TEST_OBJECT:.o=.d) \
-         $(WORKERS_TEST_OBJECT:.o=.d) $(SCHEDULING_TEST_OBJECT:.o=.d)
+         $(WORKERS_TEST_OBJECT:.o=.d) $(SCHEDULING_TEST_OBJECT:.o=.d) \
+         $(SESSION_TEST_OBJECT:.o=.d)
