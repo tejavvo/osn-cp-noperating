@@ -1,8 +1,9 @@
 # Distributed compute cluster protocol
 
 Version: 1. Status: implementation contract. Startup argument parsing, header
-encoding/decoding, and buffered connection I/O are implemented. Message payload
-encoding and application networking are subsequent steps.
+encoding/decoding, buffered connection I/O, and CLIENT_LOGIN, WORKER_REGISTER,
+WELCOME and END payload codecs are implemented. Remaining payload codecs and
+application networking are subsequent steps.
 
 This document defines the team's wire format and shared behavior. The course
 brief remains the authority for assessed behavior. Choices such as message IDs,
@@ -187,6 +188,18 @@ age. Transmit durations rather than host monotonic timestamps. CPU load uses
 `u32` hundredths of a percent, 0..10000, or UINT32_MAX when unavailable.
 
 ## 6. Login, registration, and feature support
+
+The four greeting/response payload codecs are declared in
+`include/common/messages.h` and implemented in `src/common/messages.c`.
+They use caller-owned buffers and return 0 on success or -1 with errno set.
+Outputs change only on success. Encoders reject invalid records with EINVAL
+and insufficient capacity with EMSGSIZE; decoders reject malformed payloads
+with EPROTO. NULL arguments use EINVAL. Decoders copy strings into fixed-size,
+NUL-terminated local fields; their wire representation has no terminator.
+END diagnostics must be valid UTF-8 without embedded NUL. Applications still
+check connection roles, feature negotiation, and greeting order. For example,
+a worker must reject a WELCOME with client ID 0 even though that payload is
+valid for a client connection.
 
 The client's first frame is `CLIENT_LOGIN`, containing its username. A valid
 username matches `[A-Za-z0-9_.-]{1,31}`. The scheduler returns `WELCOME` before

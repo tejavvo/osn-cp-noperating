@@ -3,7 +3,8 @@ CPPFLAGS += -Iinclude
 CFLAGS ?= -std=c11 -Wall -Wextra -Wpedantic -O2
 
 PROGRAMS = scheduler worker client
-COMMON_OBJECTS = build/common/cli.o build/common/protocol.o build/common/connection.o
+COMMON_OBJECTS = build/common/cli.o build/common/protocol.o build/common/connection.o \
+                 build/common/messages.o
 SCHEDULER_OBJECTS = build/scheduler/jobs.o build/scheduler/queue.o build/scheduler/workers.o \
                     build/scheduler/scheduling.o
 SERVER_OBJECTS = build/scheduler/session.o
@@ -20,6 +21,8 @@ SCHEDULING_TEST_BINARY = build/tests/test_scheduling
 SCHEDULING_TEST_OBJECT = build/tests/test_scheduling.o
 SESSION_TEST_BINARY = build/tests/test_session
 SESSION_TEST_OBJECT = build/tests/test_session.o
+MESSAGES_TEST_BINARY = build/tests/test_messages
+MESSAGES_TEST_OBJECT = build/tests/test_messages.o
 
 .PHONY: all clean test
 all: $(PROGRAMS)
@@ -38,6 +41,14 @@ $(TEST_OBJECT): tests/test_transport.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c $< -o $@
 
 $(TEST_BINARY): $(TEST_OBJECT) build/common/protocol.o build/common/connection.o
+	$(CC) $(CFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
+
+$(MESSAGES_TEST_OBJECT): tests/test_messages.c
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c $< -o $@
+
+$(MESSAGES_TEST_BINARY): $(MESSAGES_TEST_OBJECT) build/common/messages.o build/common/protocol.o \
+                         build/common/connection.o
 	$(CC) $(CFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
 $(QUEUE_TEST_OBJECT): tests/test_queue.c
@@ -70,16 +81,17 @@ $(SESSION_TEST_BINARY): $(SESSION_TEST_OBJECT) $(SERVER_OBJECTS) build/common/pr
 	$(CC) $(CFLAGS) $(LDFLAGS) $^ $(LDLIBS) -pthread -o $@
 
 test: $(TEST_BINARY) $(QUEUE_TEST_BINARY) $(WORKERS_TEST_BINARY) $(SCHEDULING_TEST_BINARY) \
-      $(SESSION_TEST_BINARY)
+      $(SESSION_TEST_BINARY) $(MESSAGES_TEST_BINARY)
 	./$(TEST_BINARY)
 	./$(QUEUE_TEST_BINARY)
 	./$(WORKERS_TEST_BINARY)
 	./$(SCHEDULING_TEST_BINARY)
 	./$(SESSION_TEST_BINARY)
+	./$(MESSAGES_TEST_BINARY)
 
 clean:
 	rm -rf build $(PROGRAMS)
 
 -include $(OBJECTS:.o=.d) $(TEST_OBJECT:.o=.d) $(QUEUE_TEST_OBJECT:.o=.d) \
          $(WORKERS_TEST_OBJECT:.o=.d) $(SCHEDULING_TEST_OBJECT:.o=.d) \
-         $(SESSION_TEST_OBJECT:.o=.d)
+         $(SESSION_TEST_OBJECT:.o=.d) $(MESSAGES_TEST_OBJECT:.o=.d)
