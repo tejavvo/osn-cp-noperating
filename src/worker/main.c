@@ -8,6 +8,9 @@
 #include <string.h>
 #include <unistd.h>
 
+#include <arpa/inet.h>
+#include <getopt.h>
+
 static void usage(const char *program) {
     fprintf(stderr, "usage: %s [<scheduler_ip> <scheduler_port>] -cores <num> -ram <MB> [-gpu <num>] [-discovery-port <port>]\n", program);
     fprintf(stderr, "       %s -local <command>\n", program);
@@ -99,54 +102,77 @@ static void clampcapacity(struct resources *capacity) {
 }
 
 int main(int argc, char **argv) {
-    const char *fallback_ip = NULL;
+    struct in_addr fallback_addr = {0};
     uint16_t fallback_port = 0;
     uint16_t discovery_port = CLUSTER_DEFAULT_DISCOVERY_PORT;
     struct resources capacity = {0};
 
-    bool have_cores = false, have_ram = false, have_gpu = false;
-    bool have_discovery_port = false;
-    int i = 1;
+    struct option opts[] = {
+        {"cores", required_argument, NULL, 1}, // required
+        {"ram", required_argument, NULL, 2}, // required
+        {"gpu", required_argument, NULL, 3},
+        {"discovery-port", required_argument, NULL, 4},
+        {0, 0, 0, 0}
+    };
 
     if (argc == 3 && strcmp(argv[1], "-local") == 0) {
         return runlocal(argv[2]);
     }
 
-    if (i < argc && argv[i][0] != '-') {
-        if (i + 1 >= argc || !cli_valid_ipv4(argv[i]) || !cli_parse_port(argv[i + 1], &fallback_port)) {
-            fprintf(stderr, "Invalid fallback. Expected an IPv4 address and port 1..65535.\n");
-            goto invalid;
+    do {
+        // "+" makes getopt stop at the first non-option instead of permuting, so the
+        // optional <scheduler_ip> <scheduler_port> pair is handled in default below.
+        int c = getopt_long_only(argc, argv, "+", opts, NULL);
+
+        switch (c) {
+            case 1:
+                if (!cli_parse_u32(optarg, 1u, UINT32_MAX, &capacity.cores)) {
+                    fprintf(stderr, "[WORKER] error: could not parse cores %s as a u32 bit integer\n", optarg);
+                    usage(argv[0]);
+                    return EXIT_FAILURE;
+                }
+                break;
+            case 2:
+                if (!cli_parse_u32(optarg, 1u, UINT32_MAX, &capacity.ram_mb)) {
+                    fprintf(stderr, "[WORKER] error: could not parse RAM %s as a u32 bit integer\n", optarg);
+                    usage(argv[0]);
+                    return EXIT_FAILURE;
+                }
+                break;
+            case 3:
+                if (!cli_parse_u32(optarg, 0u, UINT32_MAX, &capacity.gpu)) {
+                    fprintf(stderr, "[WORKER] error: could not parse gpu %s as a u32 bit integer\n", optarg);
+                    usage(argv[0]);
+                    return EXIT_FAILURE;
+                }
+                break;
+            case 4:
+                if (!cli_parse_port(optarg, &discovery_port)) {
+                    fprintf(stderr, "[WORKER] error: could not parse discovery port %s as a u32 bit integer\n", optarg);
+                    usage(argv[0]);
+                    return EXIT_FAILURE;
+                }
+                break;
+            default:
+                if (fallback_addr.s_addr == 0 && cli_valid_ipv4(argv[optind++], &fallback_addr)) {
+                    if (!cli_parse_port(argv[optind++], &fallback_port)) {
+                        fprintf(stderr, "[WORKER] error: on defining a fallback ip, must also define a fallback port\n");
+                        usage(argv[0]);
+                        return EXIT_FAILURE;
+                    }
+                    break;
+                }
+
+                fprintf(stderr, "[WORKER] error: bad option near '%s'\n", argv[optind - 1]);
+                usage(argv[0]);
+                return EXIT_FAILURE;
         }
-        fallback_ip = argv[i];
-        i += 2;
-    }
+    } while (optind < argc);
 
-    for (; i < argc; i += 2) {
-        if (i + 1 >= argc) {
-            fprintf(stderr, "Missing value for %s.\n", argv[i]);
-            goto invalid;
-        }
-
-        const char *option = argv[i];
-        const char *value = argv[i + 1];
-
-        if (strcmp(option, "-cores") == 0 && !have_cores && cli_parse_u32(value, 1u, UINT32_MAX, &capacity.cores)) {
-            have_cores = true;
-        } else if (strcmp(option, "-ram") == 0 && !have_ram && cli_parse_u32(value, 1u, UINT32_MAX, &capacity.ram_mb)) {
-            have_ram = true;
-        } else if (strcmp(option, "-gpu") == 0 && !have_gpu && cli_parse_u32(value, 0u, UINT32_MAX, &capacity.gpu)) {
-            have_gpu = true;
-        } else if (strcmp(option, "-discovery-port") == 0 && !have_discovery_port && cli_parse_port(value, &discovery_port)) {
-            have_discovery_port = true;
-        } else {
-            fprintf(stderr, "Unknown, repeated, or invalid option: %s %s.\n", option, value);
-            goto invalid;
-        }
-    }
-
-    if (!have_cores || !have_ram) {
-        fprintf(stderr, "Both -cores and -ram require positive integer values.\n");
-        goto invalid;
+    if (!capacity.cores || !capacity.ram_mb) {
+        fprintf(stderr, "[WORKER] error: both -cores and -ram require input.\n");
+        usage(argv[0]);
+        return EXIT_FAILURE;
     }
 
     clampcapacity(&capacity);
@@ -154,15 +180,11 @@ int main(int argc, char **argv) {
     printf("[WORKER] Advertised capacity: %" PRIu32 " cores, %" PRIu32
            " MB RAM, %" PRIu32 " GPUs. Discovery port: %u.\n",
            capacity.cores, capacity.ram_mb, capacity.gpu, (unsigned)discovery_port);
-    if (fallback_ip != NULL) {
-        printf("[WORKER] Configured fallback: %s:%u.\n", fallback_ip, (unsigned)fallback_port);
+    if (fallback_addr.s_addr != 0) {
+        printf("[WORKER] Configured fallback: %s:%u.\n", inet_ntoa(fallback_addr), (unsigned)fallback_port);
     } else {
         printf("[WORKER] No fallback address configured.\n");
     }
     printf("[WORKER] Configuration validated. Networking is not implemented yet.\n");
     return EXIT_SUCCESS;
-
-invalid:
-    usage(argv[0]);
-    return EXIT_FAILURE;
 }
