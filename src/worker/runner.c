@@ -1,6 +1,7 @@
 #define _XOPEN_SOURCE 700
 
 #include "worker/runner.h"
+#include "worker/limits.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -127,7 +128,14 @@ static ssize_t readreport(int fd, start_report_t *report) {
     return (ssize_t)total;
 }
 
-static void describestatus(int status, run_result_t *result) {
+static void describestatus(int status, uint32_t time_sec, run_result_t *result) {
+    if (WIFSIGNALED(status) && WTERMSIG(status) == SIGXCPU) {
+        result->reason = FINISH_TIMEOUT;
+        result->signal_number = SIGXCPU;
+        snprintf(result->detail, sizeof result->detail, "wall-clock timeout exceeded (%" PRIu32 "s limit)", time_sec);
+        return;
+    }
+
     if (WIFEXITED(status)) {
         result->reason = FINISH_EXITED;
         result->exit_code = WEXITSTATUS(status);
@@ -160,7 +168,7 @@ static void describefailure(const start_report_t *report, const char *command, r
     }
 }
 
-int runcommand(const char *directory, const char *command, run_result_t *result) {
+int runcommand(const char *directory, const char *command, uint32_t time_sec, uint32_t ram_mb, run_result_t *result) {
     memset(result, 0, sizeof *result);
 
     int report_pipe[2];
@@ -190,6 +198,11 @@ int runcommand(const char *directory, const char *command, run_result_t *result)
         close(report_pipe[0]);
         redirectjob(directory, report_pipe[1]);
 
+        const char *failed_step = NULL;
+        if (applylimits(time_sec, ram_mb, &failed_step) != 0) {
+            reportfailure(report_pipe[1], failed_step);
+        }
+
         // the protocol defines no arguments so ..
         char *arguments[] = {(char *)command, NULL};
         execvp(command, arguments);
@@ -214,7 +227,7 @@ int runcommand(const char *directory, const char *command, run_result_t *result)
         report.step[sizeof report.step - 1] = '\0';
         describefailure(&report, command, result);
     } else {
-        describestatus(status, result);
+        describestatus(status, time_sec, result);
     }
     return 0;
 }

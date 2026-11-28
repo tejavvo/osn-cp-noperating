@@ -7,7 +7,7 @@ COMMON_OBJECTS = build/common/cli.o build/common/protocol.o build/common/connect
 SCHEDULER_OBJECTS = build/scheduler/jobs.o build/scheduler/queue.o build/scheduler/workers.o \
                     build/scheduler/scheduling.o
 SERVER_OBJECTS = build/scheduler/session.o
-WORKER_OBJECTS = build/worker/runner.o
+WORKER_OBJECTS = build/worker/runner.o build/worker/limits.o
 
 OBJECTS = $(COMMON_OBJECTS) $(SCHEDULER_OBJECTS) $(SERVER_OBJECTS) $(WORKER_OBJECTS) $(foreach program,$(PROGRAMS),build/$(program)/main.o)
 TEST_BINARY = build/tests/test_transport

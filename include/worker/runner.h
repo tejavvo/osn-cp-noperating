@@ -18,7 +18,7 @@ typedef struct run_result {
 } run_result_t;
 
 int runprepare(uint32_t job_id, char *directory, size_t directory_size);
-int runcommand(const char *directory, const char *command, run_result_t *result);
+int runcommand(const char *directory, const char *command, uint32_t time_sec, uint32_t ram_mb, run_result_t *result);
 int runcleanup(const char *directory);
 
 #endif
