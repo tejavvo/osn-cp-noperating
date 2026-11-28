@@ -16,6 +16,7 @@ int main(int argc, char **argv)
 {
     const char *fallback_ip = NULL;
     const char *username = NULL;
+
     struct in_addr fallback_addr;
     uint16_t fallback_port = 0;
     uint16_t discovery_port = CLUSTER_DEFAULT_DISCOVERY_PORT;
