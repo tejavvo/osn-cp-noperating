@@ -40,10 +40,14 @@ bool cli_parse_port(const char *text, uint16_t *port)
     return true;
 }
 
-bool cli_valid_ipv4(const char *text)
+bool cli_valid_ipv4(const char *text, struct in_addr *address)
 {
-    struct in_addr address;
-    return text != NULL && inet_pton(AF_INET, text, &address) == 1;
+    struct in_addr parsed;
+    if (text == NULL || address == NULL || inet_pton(AF_INET, text, &parsed) != 1) {
+        return false;
+    }
+    *address = parsed;
+    return true;
 }
 
 bool cli_valid_username(const char *text)
