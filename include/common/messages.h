@@ -71,7 +71,7 @@ int message_encode_end(const struct end_message *message,
 int message_decode_end(const uint8_t *payload, size_t length,
                        struct end_message *message);
 
-/* ---- Milestone 1 client and scheduler payloads ---------------------------
+/* ---- Milestone 1 job, query, and execution payloads ---------------------
  *
  * Same conventions as above. Additional rules:
  *
@@ -81,12 +81,12 @@ int message_decode_end(const uint8_t *payload, size_t length,
  *   codec rejects nondefault later fields: preemptible must be false and
  *   group_id, every_sec, and dependency_count must be 0. Decoded specs always
  *   have dependencies == NULL, so they own no memory.
- * - `bytes` fields (LOG_DATA) are NOT copied. The
+ * - `bytes` fields (LOG_DATA, FILE_CHUNK, JOB_OUTPUT) are NOT copied. The
  *   decoded `data` pointer borrows the payload buffer and is valid only as long
  *   as that buffer is, normally the frame handler call. Copy what you retain.
  *   Chunks carry 1..CLUSTER_MAX_CHUNK_BYTES bytes and offset + length must not
  *   overflow u64.
- * - Empty payloads (NODES, STATUS) carry no
+ * - Empty payloads (NODES, STATUS, JOB_READY, JOB_START, JOB_STARTED) carry no
  *   bytes: send a header with payload_length 0 and check received frames with
  *   message_decode_empty().
  */
@@ -101,6 +101,16 @@ int message_decode_end(const uint8_t *payload, size_t length,
 #define CLUSTER_LOGS_BYTES 1u
 #define CLUSTER_LOG_DATA_MAX_BYTES (8u + 4u + CLUSTER_MAX_CHUNK_BYTES)
 #define CLUSTER_EVENT_MAX_BYTES (1u + 4u + 1u + 1u + 4u + 4u + CLUSTER_MAX_DIAGNOSTIC_BYTES)
+#define CLUSTER_JOB_PREPARE_MAX_BYTES \
+    ((4u + CLUSTER_MAX_USERNAME_BYTES) + 4u + CLUSTER_JOB_SPEC_MAX_BYTES + 1u + \
+     (4u + CLUSTER_MAX_COMMAND_BYTES) + (4u + CLUSTER_SHA256_HEX_BYTES) + 8u)
+#define CLUSTER_FILE_BEGIN_MAX_BYTES (1u + 8u + 4u + CLUSTER_SHA256_HEX_BYTES)
+#define CLUSTER_FILE_CHUNK_MAX_BYTES (1u + 8u + 4u + CLUSTER_MAX_CHUNK_BYTES)
+#define CLUSTER_FILE_END_BYTES 1u
+#define CLUSTER_JOB_OUTPUT_MAX_BYTES CLUSTER_LOG_DATA_MAX_BYTES
+#define CLUSTER_JOB_FINISHED_MAX_BYTES \
+    (1u + 4u + 4u + CLUSTER_TELEMETRY_BYTES + 4u + CLUSTER_MAX_DIAGNOSTIC_BYTES)
+#define CLUSTER_JOB_REJECTED_MAX_BYTES CLUSTER_END_MAX_BYTES
 
 /* SUBMIT_REPLY: entity_kind JOB=1 with state QUEUED/WAITING, or CRON=2 with
  * state 0. entity_id is positive.
@@ -149,7 +159,9 @@ struct logs_message {
     bool follow;
 };
 
-/* LOG_DATA: stream_offset is job-wide. `data` is borrowed; see the rules above. */
+/* LOG_DATA (stream_offset, job-wide) and JOB_OUTPUT (offset in this run's
+ * output file). `data` is borrowed; see the rules above.
+ */
 struct output_chunk_message {
     uint64_t offset;
     const uint8_t *data;
@@ -167,6 +179,53 @@ struct event_message {
     uint8_t old_state;
     uint8_t new_state;
     uint32_t template_id;
+    char detail[CLUSTER_MAX_DIAGNOSTIC_BYTES + 1u];
+};
+
+/* JOB_PREPARE: attempt >= 1. PATH requires executable_name == spec.command and
+ * an empty sha256. TRANSFER and CACHED require a safe basename (nonempty, no
+ * '/', '\\', or ".."); TRANSFER's sha256 is empty or 64 lowercase hex bytes,
+ * CACHED's must be present.
+ */
+struct job_prepare_message {
+    char owner[CLUSTER_MAX_USERNAME_BYTES + 1u];
+    uint32_t attempt;
+    struct job_spec spec;
+    uint8_t execution_mode;
+    char executable_name[CLUSTER_MAX_COMMAND_BYTES + 1u];
+    char sha256[CLUSTER_SHA256_HEX_BYTES + 1u];
+    uint64_t checkpoint_number;
+};
+
+/* FILE_BEGIN: kind EXECUTABLE=1 or CHECKPOINT=2; checkpoints are at most
+ * CLUSTER_MAX_CHECKPOINT_BYTES. sha256 is empty or 64 lowercase hex bytes.
+ */
+struct file_begin_message {
+    uint8_t kind;
+    uint64_t size;
+    char sha256[CLUSTER_SHA256_HEX_BYTES + 1u];
+};
+
+struct file_chunk_message {
+    uint8_t kind;
+    uint64_t offset;
+    const uint8_t *data;
+    uint32_t data_length;
+};
+
+struct file_end_message {
+    uint8_t kind;
+};
+
+/* JOB_FINISHED: EXITED requires exit_code <= 255 and signal_number 0;
+ * SIGNALLED requires a nonzero signal_number. Telemetry fields that are
+ * unavailable use CLUSTER_UNKNOWN_MEASUREMENT.
+ */
+struct job_finished_message {
+    uint8_t reason;
+    uint32_t exit_code;
+    uint32_t signal_number;
+    struct telemetry telemetry;
     char detail[CLUSTER_MAX_DIAGNOSTIC_BYTES + 1u];
 };
 
@@ -205,5 +264,41 @@ int message_decode_log_data(const uint8_t *payload, size_t length,
 int message_encode_event(const struct event_message *message,
                          uint8_t *output, size_t capacity, size_t *length);
 int message_decode_event(const uint8_t *payload, size_t length, struct event_message *message);
+
+int message_encode_job_prepare(const struct job_prepare_message *message,
+                               uint8_t *output, size_t capacity, size_t *length);
+int message_decode_job_prepare(const uint8_t *payload, size_t length,
+                               struct job_prepare_message *message);
+
+int message_encode_file_begin(const struct file_begin_message *message,
+                              uint8_t *output, size_t capacity, size_t *length);
+int message_decode_file_begin(const uint8_t *payload, size_t length,
+                              struct file_begin_message *message);
+
+int message_encode_file_chunk(const struct file_chunk_message *message,
+                              uint8_t *output, size_t capacity, size_t *length);
+int message_decode_file_chunk(const uint8_t *payload, size_t length,
+                              struct file_chunk_message *message);
+
+int message_encode_file_end(const struct file_end_message *message,
+                            uint8_t *output, size_t capacity, size_t *length);
+int message_decode_file_end(const uint8_t *payload, size_t length,
+                            struct file_end_message *message);
+
+int message_encode_job_output(const struct output_chunk_message *message,
+                              uint8_t *output, size_t capacity, size_t *length);
+int message_decode_job_output(const uint8_t *payload, size_t length,
+                              struct output_chunk_message *message);
+
+int message_encode_job_finished(const struct job_finished_message *message,
+                                uint8_t *output, size_t capacity, size_t *length);
+int message_decode_job_finished(const uint8_t *payload, size_t length,
+                                struct job_finished_message *message);
+
+/* JOB_REJECTED has END's layout (status, detail) but status must not be OK. */
+int message_encode_job_rejected(const struct end_message *message,
+                                uint8_t *output, size_t capacity, size_t *length);
+int message_decode_job_rejected(const uint8_t *payload, size_t length,
+                                struct end_message *message);
 
 #endif

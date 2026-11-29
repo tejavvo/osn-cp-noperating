@@ -48,6 +48,11 @@ static struct job_spec spec_ls(void)
     return spec;
 }
 
+static const struct telemetry NO_TELEMETRY = {
+    CLUSTER_UNKNOWN_MEASUREMENT, CLUSTER_UNKNOWN_MEASUREMENT,
+    CLUSTER_UNKNOWN_MEASUREMENT, CLUSTER_UNKNOWN_MEASUREMENT
+};
+
 /* ---- Type-erased codec driver ------------------------------------------- */
 
 union record {
@@ -58,6 +63,12 @@ union record {
     struct logs_message logs;
     struct output_chunk_message chunk;
     struct event_message event;
+    struct job_prepare_message prepare;
+    struct file_begin_message file_begin;
+    struct file_chunk_message file_chunk;
+    struct file_end_message file_end;
+    struct job_finished_message finished;
+    struct end_message rejected;
 };
 
 typedef int (*encoder)(const union record *, uint8_t *, size_t, size_t *);
@@ -76,6 +87,13 @@ ADAPTER(status_reply, status)
 ADAPTER(logs, logs)
 ADAPTER(log_data, chunk)
 ADAPTER(event, event)
+ADAPTER(job_prepare, prepare)
+ADAPTER(file_begin, file_begin)
+ADAPTER(file_chunk, file_chunk)
+ADAPTER(file_end, file_end)
+ADAPTER(job_output, chunk)
+ADAPTER(job_finished, finished)
+ADAPTER(job_rejected, rejected)
 
 struct codec {
     const char *name;
@@ -90,6 +108,13 @@ static const struct codec STATUS_REPLY = {"STATUS_REPLY", enc_status_reply, dec_
 static const struct codec LOGS = {"LOGS", enc_logs, dec_logs};
 static const struct codec LOG_DATA = {"LOG_DATA", enc_log_data, dec_log_data};
 static const struct codec EVENT = {"EVENT", enc_event, dec_event};
+static const struct codec JOB_PREPARE = {"JOB_PREPARE", enc_job_prepare, dec_job_prepare};
+static const struct codec FILE_BEGIN = {"FILE_BEGIN", enc_file_begin, dec_file_begin};
+static const struct codec FILE_CHUNK = {"FILE_CHUNK", enc_file_chunk, dec_file_chunk};
+static const struct codec FILE_END = {"FILE_END", enc_file_end, dec_file_end};
+static const struct codec JOB_OUTPUT = {"JOB_OUTPUT", enc_job_output, dec_job_output};
+static const struct codec JOB_FINISHED = {"JOB_FINISHED", enc_job_finished, dec_job_finished};
+static const struct codec JOB_REJECTED = {"JOB_REJECTED", enc_job_rejected, dec_job_rejected};
 
 static uint8_t out[CLUSTER_MAX_PAYLOAD_BYTES + 16];
 static uint8_t scratch[CLUSTER_MAX_PAYLOAD_BYTES + 16];
@@ -193,7 +218,7 @@ static void test_empty_payloads(void)
     CHECK(message_decode_empty(NULL, 0) == 0);
     CHECK(message_decode_empty(&byte, 0) == 0);
     CHECK(message_decode_empty(&byte, 1) == -1 && errno == EPROTO);
-    puts("PASS empty NODES/STATUS payloads");
+    puts("PASS empty NODES/STATUS/JOB_READY/JOB_START/JOB_STARTED payloads");
 }
 
 static void test_submit(void)
@@ -419,6 +444,85 @@ static void test_event(void)
     puts("PASS EVENT layout and per-kind state, worker, and template rules");
 }
 
+static void test_job_prepare(void)
+{
+    static union record r;
+    static struct bytes b;
+    memset(&r, 0, sizeof(r));
+    strcpy(r.prepare.owner, "bob");
+    r.prepare.attempt = 1;
+    r.prepare.spec = spec_ls();
+    r.prepare.execution_mode = EXECUTION_PATH;
+    strcpy(r.prepare.executable_name, "ls");
+    b.length = 0;
+    b_str(&b, "bob"); b_u32(&b, 1); b_spec(&b, "ls");
+    b_u8(&b, 1); b_str(&b, "ls"); b_str(&b, ""); b_u64(&b, 0);
+    check_codec(&JOB_PREPARE, &r, &b);
+
+    const char *hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    static union record t;
+    t = r;
+    strcpy(t.prepare.spec.command, "./build/hello");
+    t.prepare.execution_mode = EXECUTION_TRANSFER;
+    strcpy(t.prepare.executable_name, "hello");
+    accept_record(&JOB_PREPARE, &t);
+    strcpy(t.prepare.sha256, hash);
+    accept_record(&JOB_PREPARE, &t);
+    b.length = 0;
+    b_str(&b, "bob"); b_u32(&b, 1); b_spec(&b, "./build/hello");
+    b_u8(&b, 2); b_str(&b, "hello"); b_str(&b, hash); b_u64(&b, 0);
+    check_codec(&JOB_PREPARE, &t, &b);
+    t.prepare.execution_mode = EXECUTION_CACHED;
+    accept_record(&JOB_PREPARE, &t);
+
+    static union record bad;
+    bad = r; bad.prepare.attempt = 0;
+    reject_record(&JOB_PREPARE, &bad, sizeof(out), EINVAL);
+    bad = r; strcpy(bad.prepare.executable_name, "cat");   /* PATH name != command */
+    reject_record(&JOB_PREPARE, &bad, sizeof(out), EINVAL);
+    bad = r; strcpy(bad.prepare.sha256, hash);              /* PATH with a hash */
+    reject_record(&JOB_PREPARE, &bad, sizeof(out), EINVAL);
+    bad = r; bad.prepare.execution_mode = 4;
+    reject_record(&JOB_PREPARE, &bad, sizeof(out), EINVAL);
+    bad = t; bad.prepare.sha256[0] = '\0';                  /* CACHED needs a hash */
+    reject_record(&JOB_PREPARE, &bad, sizeof(out), EINVAL);
+    const char *unsafe[] = {"", "a/b", "a\\b", "..", "x..y", "../etc"};
+    for (size_t i = 0; i < sizeof(unsafe) / sizeof(unsafe[0]); ++i) {
+        bad = t; bad.prepare.execution_mode = EXECUTION_TRANSFER;
+        strcpy(bad.prepare.executable_name, unsafe[i]);
+        reject_record(&JOB_PREPARE, &bad, sizeof(out), EINVAL);
+    }
+    const char *bad_hashes[] = {
+        "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef",
+        "0123456789abcdef",
+        "g123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    };
+    for (size_t i = 0; i < sizeof(bad_hashes) / sizeof(bad_hashes[0]); ++i) {
+        bad = t; bad.prepare.execution_mode = EXECUTION_TRANSFER;
+        strcpy(bad.prepare.sha256, bad_hashes[i]);
+        reject_record(&JOB_PREPARE, &bad, sizeof(out), EINVAL);
+    }
+
+    /* Wire-level: TRANSFER name "../x" must be refused by the worker's decoder. */
+    b.length = 0;
+    b_str(&b, "bob"); b_u32(&b, 1); b_spec(&b, "./x");
+    b_u8(&b, 2); b_str(&b, "../x"); b_str(&b, ""); b_u64(&b, 0);
+    reject_payload(&JOB_PREPARE, b.data, b.length);
+
+    static union record big;
+    big = t;
+    memset(big.prepare.owner, 'o', CLUSTER_MAX_USERNAME_BYTES);
+    big.prepare.owner[CLUSTER_MAX_USERNAME_BYTES] = '\0';
+    memset(big.prepare.spec.command, 'c', CLUSTER_MAX_COMMAND_BYTES);
+    big.prepare.spec.command[CLUSTER_MAX_COMMAND_BYTES] = '\0';
+    memset(big.prepare.executable_name, 'e', CLUSTER_MAX_COMMAND_BYTES);
+    big.prepare.executable_name[CLUSTER_MAX_COMMAND_BYTES] = '\0';
+    size_t length;
+    CHECK(message_encode_job_prepare(&big.prepare, out, sizeof(out), &length) == 0);
+    CHECK(length == CLUSTER_JOB_PREPARE_MAX_BYTES);
+    puts("PASS JOB_PREPARE modes, PATH name match, safe basenames, and SHA-256 format");
+}
+
 static uint8_t chunk_data[CLUSTER_MAX_CHUNK_BYTES + 1];
 
 static void fill_chunk_data(void)
@@ -471,6 +575,128 @@ static void test_log_data(void)
     puts("PASS LOG_DATA binary data, borrowing, size and offset limits");
 }
 
+static void test_worker_chunks(void)
+{
+    const uint8_t *data = chunk_data;
+    static union record r;
+    static struct bytes b;
+    fill_chunk_data();
+    r.chunk = (struct output_chunk_message){.offset = 5, .data = data, .data_length = 4};
+    b.length = 0;
+    b_u64(&b, 5); b_u32(&b, 4); b_raw(&b, data, 4);
+    check_codec(&JOB_OUTPUT, &r, &b);
+    struct output_chunk_message decoded;
+    CHECK(message_decode_job_output(b.data, b.length, &decoded) == 0);
+    CHECK(decoded.data == b.data + 12);
+
+    r.chunk.data_length = CLUSTER_MAX_CHUNK_BYTES;
+    b.length = 0;
+    b_u64(&b, 5); b_u32(&b, CLUSTER_MAX_CHUNK_BYTES); b_raw(&b, data, CLUSTER_MAX_CHUNK_BYTES);
+    CHECK(b.length == CLUSTER_JOB_OUTPUT_MAX_BYTES);
+    check_codec(&JOB_OUTPUT, &r, &b);
+    union record bad = r;
+    bad.chunk.data_length = CLUSTER_MAX_CHUNK_BYTES + 1;
+    reject_record(&JOB_OUTPUT, &bad, sizeof(out), EINVAL);
+    bad.chunk.data_length = 0;
+    reject_record(&JOB_OUTPUT, &bad, sizeof(out), EINVAL);
+    b.length = 0;
+    b_u64(&b, 0); b_u32(&b, CLUSTER_MAX_CHUNK_BYTES + 1); b_raw(&b, data, CLUSTER_MAX_CHUNK_BYTES + 1);
+    reject_payload(&JOB_OUTPUT, b.data, b.length);
+
+    r.file_chunk = (struct file_chunk_message){FILE_EXECUTABLE, 60000, data, 3};
+    b.length = 0;
+    b_u8(&b, 1); b_u64(&b, 60000); b_u32(&b, 3); b_raw(&b, data, 3);
+    check_codec(&FILE_CHUNK, &r, &b);
+    reject_byte(&FILE_CHUNK, &b, 0, 0);
+    reject_byte(&FILE_CHUNK, &b, 0, 3);
+    struct file_chunk_message file_decoded;
+    CHECK(message_decode_file_chunk(b.data, b.length, &file_decoded) == 0);
+    CHECK(file_decoded.data == b.data + 13);
+    bad = r; bad.file_chunk.offset = UINT64_MAX;
+    reject_record(&FILE_CHUNK, &bad, sizeof(out), EINVAL);
+    puts("PASS JOB_OUTPUT/FILE_CHUNK binary data, borrowing, size and offset limits");
+}
+
+static void test_file_begin_end(void)
+{
+    const char *hash = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+    static union record r;
+    static struct bytes b;
+    memset(&r, 0, sizeof(r));
+    r.file_begin.kind = FILE_EXECUTABLE;
+    r.file_begin.size = UINT64_C(5000000000);
+    strcpy(r.file_begin.sha256, hash);
+    b.length = 0;
+    b_u8(&b, 1); b_u64(&b, UINT64_C(5000000000)); b_str(&b, hash);
+    CHECK(b.length == CLUSTER_FILE_BEGIN_MAX_BYTES);
+    check_codec(&FILE_BEGIN, &r, &b);
+
+    union record ok = r;
+    ok.file_begin.sha256[0] = '\0';
+    ok.file_begin.size = 0;
+    accept_record(&FILE_BEGIN, &ok);
+    ok.file_begin.kind = FILE_CHECKPOINT;
+    ok.file_begin.size = CLUSTER_MAX_CHECKPOINT_BYTES;
+    accept_record(&FILE_BEGIN, &ok);
+    union record bad = ok;
+    bad.file_begin.size = CLUSTER_MAX_CHECKPOINT_BYTES + 1;
+    reject_record(&FILE_BEGIN, &bad, sizeof(out), EINVAL);
+    reject_byte(&FILE_BEGIN, &b, 0, 0);
+    reject_byte(&FILE_BEGIN, &b, 0, 3);
+    reject_byte(&FILE_BEGIN, &b, 13, 'F');   /* uppercase hex */
+    reject_byte(&FILE_BEGIN, &b, 12, 63);    /* hash length 63 */
+
+    r.file_end.kind = FILE_CHECKPOINT;
+    b.length = 0;
+    b_u8(&b, 2);
+    check_codec(&FILE_END, &r, &b);
+    reject_byte(&FILE_END, &b, 0, 0);
+    puts("PASS FILE_BEGIN/FILE_END kinds, large sizes, checkpoint limit, and hashes");
+}
+
+static void test_job_finished_and_rejected(void)
+{
+    static union record r;
+    static struct bytes b;
+    memset(&r, 0, sizeof(r));
+    r.finished.reason = FINISH_EXITED;
+    r.finished.exit_code = 127;
+    r.finished.telemetry = NO_TELEMETRY;
+    strcpy(r.finished.detail, "command not found");
+    b.length = 0;
+    b_u8(&b, 1); b_u32(&b, 127); b_u32(&b, 0);
+    b_u64(&b, UINT64_MAX); b_u64(&b, UINT64_MAX); b_u64(&b, UINT64_MAX); b_u64(&b, UINT64_MAX);
+    b_str(&b, "command not found");
+    check_codec(&JOB_FINISHED, &r, &b);
+
+    union record ok = r;
+    ok.finished.reason = FINISH_SIGNALLED; ok.finished.exit_code = 0; ok.finished.signal_number = 9;
+    accept_record(&JOB_FINISHED, &ok);
+    ok.finished.reason = FINISH_TIMEOUT; ok.finished.signal_number = 9;
+    accept_record(&JOB_FINISHED, &ok);
+    ok.finished.reason = FINISH_START_ERROR; ok.finished.exit_code = 127; ok.finished.signal_number = 0;
+    accept_record(&JOB_FINISHED, &ok);
+
+    reject_byte(&JOB_FINISHED, &b, 0, 0);
+    reject_byte(&JOB_FINISHED, &b, 0, 9);
+    reject_byte(&JOB_FINISHED, &b, 3, 1);    /* exit code 0x17f > 255 */
+    reject_byte(&JOB_FINISHED, &b, 8, 9);    /* exited with a signal */
+    union record bad = ok;
+    bad.finished.reason = FINISH_SIGNALLED; bad.finished.signal_number = 0;
+    reject_record(&JOB_FINISHED, &bad, sizeof(out), EINVAL);
+
+    r.rejected.status = STATUS_IO_ERROR;
+    strcpy(r.rejected.detail, "disk full");
+    b.length = 0;
+    b_u16(&b, 6); b_str(&b, "disk full");
+    check_codec(&JOB_REJECTED, &r, &b);
+    reject_byte(&JOB_REJECTED, &b, 1, 0);    /* OK is not a rejection */
+    reject_byte(&JOB_REJECTED, &b, 1, 9);
+    bad = r; bad.rejected.status = STATUS_OK;
+    reject_record(&JOB_REJECTED, &bad, sizeof(out), EINVAL);
+    puts("PASS JOB_FINISHED reason/exit/signal rules and JOB_REJECTED non-OK status");
+}
+
 /* Every string one byte over its limit, inside an otherwise valid payload.
  * Without the decoder's length guard these overflow into the next field of
  * the same struct, which AddressSanitizer cannot see.
@@ -509,6 +735,46 @@ static void test_string_limits(void)
     puts("PASS every client/scheduler string at its limit accepted and one byte over rejected");
 }
 
+static void test_worker_string_limits(void)
+{
+    static char text[CLUSTER_MAX_COMMAND_BYTES + 2];
+    static struct bytes b;
+    const char *hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    for (int over = 0; over <= 1; ++over) {
+        size_t command = CLUSTER_MAX_COMMAND_BYTES + (size_t)over;
+        size_t detail = CLUSTER_MAX_DIAGNOSTIC_BYTES + (size_t)over;
+        size_t sha = CLUSTER_SHA256_HEX_BYTES + (size_t)over;
+        static union record decoded;
+
+        memset(text, 'd', detail); text[detail] = '\0';
+        b.length = 0;
+        b_u8(&b, 1); b_u32(&b, 0); b_u32(&b, 0);
+        for (int i = 0; i < 4; ++i) b_u64(&b, 0);
+        b_str(&b, text);
+        if (over) reject_payload(&JOB_FINISHED, b.data, b.length);
+        else CHECK(dec_job_finished(b.data, b.length, &decoded) == 0);
+
+        b.length = 0; b_u16(&b, 6); b_str(&b, text);
+        if (over) reject_payload(&JOB_REJECTED, b.data, b.length);
+        else CHECK(dec_job_rejected(b.data, b.length, &decoded) == 0);
+
+        memset(text, 'e', command); text[command] = '\0';
+        b.length = 0;
+        b_str(&b, "bob"); b_u32(&b, 1); b_spec(&b, "./x");
+        b_u8(&b, 2); b_str(&b, text); b_str(&b, ""); b_u64(&b, 0);
+        if (over) reject_payload(&JOB_PREPARE, b.data, b.length);
+        else CHECK(dec_job_prepare(b.data, b.length, &decoded) == 0);
+
+        memcpy(text, hash, CLUSTER_SHA256_HEX_BYTES);
+        text[CLUSTER_SHA256_HEX_BYTES] = 'a'; text[sha] = '\0';
+        b.length = 0; b_u8(&b, 1); b_u64(&b, 10); b_str(&b, text);
+        if (over) reject_payload(&FILE_BEGIN, b.data, b.length);
+        else CHECK(dec_file_begin(b.data, b.length, &decoded) == 0);
+    }
+    puts("PASS every worker string at its limit accepted and one byte over rejected");
+}
+
 int main(void)
 {
     test_empty_payloads();
@@ -519,6 +785,11 @@ int main(void)
     test_event();
     test_log_data();
     test_string_limits();
+    test_job_prepare();
+    test_worker_chunks();
+    test_file_begin_end();
+    test_job_finished_and_rejected();
+    test_worker_string_limits();
     puts("All job message tests passed.");
     return EXIT_SUCCESS;
 }
