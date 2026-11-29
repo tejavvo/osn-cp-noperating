@@ -140,7 +140,7 @@ int message_encode_client_login(const struct client_login_message *message,
 int message_decode_client_login(const uint8_t *payload, size_t length,
                                 struct client_login_message *message)
 {
-    if (payload == NULL || message == NULL) return fail(EINVAL);
+    if ((payload == NULL && length != 0) || message == NULL) return fail(EINVAL);
     if (length < 8 || length > CLUSTER_CLIENT_LOGIN_MAX_BYTES) return fail(EPROTO);
     uint32_t username_length = read_u32(payload);
     if (username_length != length - 8 || !valid_username(payload + 4, username_length)) {
@@ -172,7 +172,7 @@ int message_encode_worker_register(const struct worker_register_message *message
 int message_decode_worker_register(const uint8_t *payload, size_t length,
                                    struct worker_register_message *message)
 {
-    if (payload == NULL || message == NULL) return fail(EINVAL);
+    if ((payload == NULL && length != 0) || message == NULL) return fail(EINVAL);
     if (length != CLUSTER_WORKER_REGISTER_BYTES) return fail(EPROTO);
     struct worker_register_message decoded = {
         .capacity = {read_u32(payload), read_u32(payload + 4), read_u32(payload + 8)},
@@ -205,7 +205,7 @@ int message_encode_welcome(const struct welcome_message *message,
 int message_decode_welcome(const uint8_t *payload, size_t length,
                            struct welcome_message *message)
 {
-    if (payload == NULL || message == NULL) return fail(EINVAL);
+    if ((payload == NULL && length != 0) || message == NULL) return fail(EINVAL);
     if (length != CLUSTER_WELCOME_BYTES) return fail(EPROTO);
     struct welcome_message decoded = {
         .worker_id = read_u32(payload),
@@ -235,7 +235,7 @@ int message_encode_end(const struct end_message *message,
 
 int message_decode_end(const uint8_t *payload, size_t length, struct end_message *message)
 {
-    if (payload == NULL || message == NULL) return fail(EINVAL);
+    if ((payload == NULL && length != 0) || message == NULL) return fail(EINVAL);
     if (length < 6 || length > CLUSTER_END_MAX_BYTES) return fail(EPROTO);
     uint16_t status = read_u16(payload);
     uint32_t detail_length = read_u32(payload + 2);
@@ -244,6 +244,568 @@ int message_decode_end(const uint8_t *payload, size_t length, struct end_message
     struct end_message decoded = {0};
     decoded.status = status;
     memcpy(decoded.detail, payload + 6, detail_length);
+    *message = decoded;
+    return 0;
+}
+
+/* ---- Milestone 1 job, query, and execution payloads --------------------- */
+
+_Static_assert(CLUSTER_STATUS_REPLY_MAX_BYTES <= CLUSTER_MAX_PAYLOAD_BYTES, "STATUS_REPLY too large");
+
+/* A writer with data == NULL only counts bytes. Each encoder validates its
+ * record, runs its writer once to size the payload, checks capacity, and only
+ * then writes, so the output buffer is untouched on failure.
+ */
+struct writer {
+    uint8_t *data;
+    size_t used;
+};
+
+static void put_raw(struct writer *writer, const void *bytes, size_t count)
+{
+    if (writer->data != NULL && count > 0) {
+        memcpy(writer->data + writer->used, bytes, count);
+    }
+    writer->used += count;
+}
+
+static void put_u8(struct writer *writer, uint8_t value)
+{
+    put_raw(writer, &value, 1);
+}
+
+static void put_u32(struct writer *writer, uint32_t value)
+{
+    uint8_t bytes[4];
+    write_u32(bytes, value);
+    put_raw(writer, bytes, sizeof(bytes));
+}
+
+static void put_u64(struct writer *writer, uint64_t value)
+{
+    uint8_t bytes[8];
+    write_u32(bytes, (uint32_t)(value >> 32));
+    write_u32(bytes + 4, (uint32_t)value);
+    put_raw(writer, bytes, sizeof(bytes));
+}
+
+/* Callers have validated that text is terminated within its field. */
+static void put_str(struct writer *writer, const char *text)
+{
+    size_t length = strlen(text);
+    put_u32(writer, (uint32_t)length);
+    put_raw(writer, text, length);
+}
+
+static void put_data(struct writer *writer, const uint8_t *data, uint32_t length)
+{
+    put_u32(writer, length);
+    put_raw(writer, data, length);
+}
+
+static void put_resources(struct writer *writer, const struct resources *resources)
+{
+    put_u32(writer, resources->cores);
+    put_u32(writer, resources->ram_mb);
+    put_u32(writer, resources->gpu);
+}
+
+static void put_job_spec(struct writer *writer, const struct job_spec *spec)
+{
+    put_str(writer, spec->command);
+    put_resources(writer, &spec->resources);
+    put_u32(writer, spec->time_sec);
+    put_u8(writer, spec->priority);
+    put_u8(writer, spec->preemptible ? 1 : 0);
+    put_u32(writer, spec->group_id);
+    put_u32(writer, spec->every_sec);
+    put_u32(writer, spec->dependency_count); /* Always 0 until dependencies land. */
+}
+
+static void put_telemetry(struct writer *writer, const struct telemetry *telemetry)
+{
+    put_u64(writer, telemetry->ram_bytes);
+    put_u64(writer, telemetry->peak_ram_bytes);
+    put_u64(writer, telemetry->page_faults);
+    put_u64(writer, telemetry->cpu_usec);
+}
+
+typedef void (*payload_writer)(struct writer *, const void *);
+
+static int encode_with(payload_writer write, const void *record,
+                       uint8_t *output, size_t capacity, size_t *length)
+{
+    struct writer counter = {NULL, 0};
+    write(&counter, record);
+    if (output_ready(output, capacity, counter.used, length) < 0) return -1;
+    struct writer writer = {output, 0};
+    write(&writer, record);
+    *length = writer.used;
+    return 0;
+}
+
+/* Reader: any short read or invalid field sets `bad`; later reads return 0. */
+struct reader {
+    const uint8_t *next;
+    size_t left;
+    bool bad;
+};
+
+static const uint8_t *take(struct reader *reader, size_t count)
+{
+    if (reader->bad || count > reader->left) {
+        reader->bad = true;
+        return NULL;
+    }
+    const uint8_t *start = reader->next;
+    reader->next += count;
+    reader->left -= count;
+    return start;
+}
+
+static uint8_t get_u8(struct reader *reader)
+{
+    const uint8_t *bytes = take(reader, 1);
+    return bytes == NULL ? 0 : bytes[0];
+}
+
+static uint32_t get_u32(struct reader *reader)
+{
+    const uint8_t *bytes = take(reader, 4);
+    return bytes == NULL ? 0 : read_u32(bytes);
+}
+
+static uint64_t get_u64(struct reader *reader)
+{
+    const uint8_t *bytes = take(reader, 8);
+    return bytes == NULL ? 0 : ((uint64_t)read_u32(bytes) << 32) | read_u32(bytes + 4);
+}
+
+static bool get_bool(struct reader *reader)
+{
+    uint8_t value = get_u8(reader);
+    if (value > 1) reader->bad = true;
+    return value == 1;
+}
+
+/* Copies a length-prefixed string into a field of maximum + 1 bytes. The
+ * record validator checks content rules; UTF-8 and NUL are checked here.
+ */
+static void get_str(struct reader *reader, char *field, size_t maximum)
+{
+    uint32_t length = get_u32(reader);
+    if (!reader->bad && length > maximum) reader->bad = true;
+    const uint8_t *bytes = take(reader, length);
+    if (bytes == NULL) return;
+    if (!valid_utf8(bytes, length)) {
+        reader->bad = true;
+        return;
+    }
+    memcpy(field, bytes, length);
+    field[length] = '\0';
+}
+
+static const uint8_t *get_data(struct reader *reader, uint32_t *length)
+{
+    *length = get_u32(reader);
+    if (!reader->bad && (*length == 0 || *length > CLUSTER_MAX_CHUNK_BYTES)) reader->bad = true;
+    return take(reader, *length);
+}
+
+static void get_resources(struct reader *reader, struct resources *resources)
+{
+    resources->cores = get_u32(reader);
+    resources->ram_mb = get_u32(reader);
+    resources->gpu = get_u32(reader);
+}
+
+static void get_job_spec(struct reader *reader, struct job_spec *spec)
+{
+    get_str(reader, spec->command, CLUSTER_MAX_COMMAND_BYTES);
+    get_resources(reader, &spec->resources);
+    spec->time_sec = get_u32(reader);
+    spec->priority = get_u8(reader);
+    spec->preemptible = get_bool(reader);
+    spec->group_id = get_u32(reader);
+    spec->every_sec = get_u32(reader);
+    spec->dependency_count = get_u32(reader);
+    spec->dependencies = NULL;
+}
+
+static void get_telemetry(struct reader *reader, struct telemetry *telemetry)
+{
+    telemetry->ram_bytes = get_u64(reader);
+    telemetry->peak_ram_bytes = get_u64(reader);
+    telemetry->page_faults = get_u64(reader);
+    telemetry->cpu_usec = get_u64(reader);
+}
+
+static bool reader_finished(const struct reader *reader)
+{
+    return !reader->bad && reader->left == 0;
+}
+
+/* ---- Record validation, shared by encoders (EINVAL) and decoders (EPROTO) */
+
+static bool valid_text(const char *text, size_t maximum)
+{
+    size_t length;
+    return string_length(text, maximum, &length) &&
+           valid_utf8((const uint8_t *)text, length);
+}
+
+static bool valid_owner(const char *owner)
+{
+    size_t length;
+    return string_length(owner, CLUSTER_MAX_USERNAME_BYTES, &length) &&
+           valid_username((const uint8_t *)owner, length);
+}
+
+static bool valid_job_state(uint8_t state)
+{
+    return state >= JOB_QUEUED && state <= JOB_FAILED_PERMANENT;
+}
+
+static bool valid_worker_state(uint8_t state)
+{
+    return state >= WORKER_ALIVE && state <= WORKER_DRAINING;
+}
+
+static bool valid_assigned_worker(uint32_t worker_id)
+{
+    return worker_id == 0 || worker_id >= CLUSTER_FIRST_WORKER_ID;
+}
+
+static bool valid_priority(uint8_t priority)
+{
+    return priority >= 1 && priority <= 3;
+}
+
+static bool valid_job_spec(const struct job_spec *spec)
+{
+    size_t length;
+    return valid_text(spec->command, CLUSTER_MAX_COMMAND_BYTES) &&
+           string_length(spec->command, CLUSTER_MAX_COMMAND_BYTES, &length) && length > 0 &&
+           spec->resources.cores > 0 && spec->resources.ram_mb > 0 && spec->time_sec > 0 &&
+           valid_priority(spec->priority) &&
+           /* Milestone 1 defaults; later milestones relax these. */
+           !spec->preemptible && spec->group_id == 0 && spec->every_sec == 0 &&
+           spec->dependency_count == 0;
+}
+
+static bool valid_chunk(uint64_t offset, const uint8_t *data, uint32_t length)
+{
+    return data != NULL && length > 0 && length <= CLUSTER_MAX_CHUNK_BYTES &&
+           offset <= UINT64_MAX - length;
+}
+
+/* ---- Empty payloads ------------------------------------------------------ */
+
+int message_decode_empty(const uint8_t *payload, size_t length)
+{
+    (void)payload;
+    return length == 0 ? 0 : fail(EPROTO);
+}
+
+/* ---- SUBMIT -------------------------------------------------------------- */
+
+static void write_submit(struct writer *writer, const void *record)
+{
+    put_job_spec(writer, record);
+}
+
+int message_encode_submit(const struct job_spec *spec,
+                          uint8_t *output, size_t capacity, size_t *length)
+{
+    if (spec == NULL || !valid_job_spec(spec)) return fail(EINVAL);
+    return encode_with(write_submit, spec, output, capacity, length);
+}
+
+int message_decode_submit(const uint8_t *payload, size_t length, struct job_spec *spec)
+{
+    if ((payload == NULL && length != 0) || spec == NULL) return fail(EINVAL);
+    struct reader reader = {payload, length, false};
+    struct job_spec decoded = {0};
+    get_job_spec(&reader, &decoded);
+    if (!reader_finished(&reader) || !valid_job_spec(&decoded)) return fail(EPROTO);
+    *spec = decoded;
+    return 0;
+}
+
+/* ---- SUBMIT_REPLY -------------------------------------------------------- */
+
+static bool valid_submit_reply(const struct submit_reply_message *message)
+{
+    if (message->entity_id == 0) return false;
+    if (message->entity_kind == ENTITY_JOB) {
+        return message->state == JOB_QUEUED || message->state == JOB_WAITING;
+    }
+    return message->entity_kind == ENTITY_CRON && message->state == 0;
+}
+
+static void write_submit_reply(struct writer *writer, const void *record)
+{
+    const struct submit_reply_message *message = record;
+    put_u8(writer, message->entity_kind);
+    put_u32(writer, message->entity_id);
+    put_u8(writer, message->state);
+}
+
+int message_encode_submit_reply(const struct submit_reply_message *message,
+                                uint8_t *output, size_t capacity, size_t *length)
+{
+    if (message == NULL || !valid_submit_reply(message)) return fail(EINVAL);
+    return encode_with(write_submit_reply, message, output, capacity, length);
+}
+
+int message_decode_submit_reply(const uint8_t *payload, size_t length,
+                                struct submit_reply_message *message)
+{
+    if ((payload == NULL && length != 0) || message == NULL) return fail(EINVAL);
+    struct reader reader = {payload, length, false};
+    struct submit_reply_message decoded;
+    decoded.entity_kind = get_u8(&reader);
+    decoded.entity_id = get_u32(&reader);
+    decoded.state = get_u8(&reader);
+    if (!reader_finished(&reader) || !valid_submit_reply(&decoded)) return fail(EPROTO);
+    *message = decoded;
+    return 0;
+}
+
+/* ---- NODE_ITEM ----------------------------------------------------------- */
+
+static bool valid_node_item(const struct node_item_message *message)
+{
+    return message->worker_id >= CLUSTER_FIRST_WORKER_ID && valid_worker_state(message->state) &&
+           message->total.cores > 0 && message->total.ram_mb > 0 &&
+           message->free_cores <= message->total.cores &&
+           message->free_ram_mb <= message->total.ram_mb &&
+           message->free_gpu <= message->total.gpu &&
+           (message->cpu_load <= 10000u || message->cpu_load == CLUSTER_UNKNOWN_CPU_LOAD);
+}
+
+static void write_node_item(struct writer *writer, const void *record)
+{
+    const struct node_item_message *message = record;
+    put_u32(writer, message->worker_id);
+    put_u8(writer, message->state);
+    put_resources(writer, &message->total);
+    put_u32(writer, message->free_cores);
+    put_u32(writer, message->free_ram_mb);
+    put_u32(writer, message->free_gpu);
+    put_u32(writer, message->running_jobs);
+    put_u32(writer, message->reserved_jobs);
+    put_u32(writer, message->cpu_load);
+}
+
+int message_encode_node_item(const struct node_item_message *message,
+                             uint8_t *output, size_t capacity, size_t *length)
+{
+    if (message == NULL || !valid_node_item(message)) return fail(EINVAL);
+    return encode_with(write_node_item, message, output, capacity, length);
+}
+
+int message_decode_node_item(const uint8_t *payload, size_t length,
+                             struct node_item_message *message)
+{
+    if ((payload == NULL && length != 0) || message == NULL) return fail(EINVAL);
+    struct reader reader = {payload, length, false};
+    struct node_item_message decoded;
+    decoded.worker_id = get_u32(&reader);
+    decoded.state = get_u8(&reader);
+    get_resources(&reader, &decoded.total);
+    decoded.free_cores = get_u32(&reader);
+    decoded.free_ram_mb = get_u32(&reader);
+    decoded.free_gpu = get_u32(&reader);
+    decoded.running_jobs = get_u32(&reader);
+    decoded.reserved_jobs = get_u32(&reader);
+    decoded.cpu_load = get_u32(&reader);
+    if (!reader_finished(&reader) || !valid_node_item(&decoded)) return fail(EPROTO);
+    *message = decoded;
+    return 0;
+}
+
+/* ---- STATUS_REPLY -------------------------------------------------------- */
+
+static bool valid_status_reply(const struct status_reply_message *message)
+{
+    return valid_owner(message->owner) && valid_job_state(message->state) &&
+           valid_assigned_worker(message->worker_id) &&
+           valid_priority(message->priority) && valid_priority(message->effective_priority) &&
+           message->effective_priority <= message->priority &&
+           valid_job_spec(&message->spec) &&
+           valid_text(message->detail, CLUSTER_MAX_DIAGNOSTIC_BYTES);
+}
+
+static void write_status_reply(struct writer *writer, const void *record)
+{
+    const struct status_reply_message *message = record;
+    put_str(writer, message->owner);
+    put_u8(writer, message->state);
+    put_u32(writer, message->worker_id);
+    put_u32(writer, message->attempt);
+    put_u8(writer, message->priority);
+    put_u8(writer, message->effective_priority);
+    put_job_spec(writer, &message->spec);
+    put_telemetry(writer, &message->telemetry);
+    put_u64(writer, message->checkpoint_number);
+    put_u32(writer, message->checkpoint_size);
+    put_u64(writer, message->checkpoint_age_ms);
+    put_str(writer, message->detail);
+}
+
+int message_encode_status_reply(const struct status_reply_message *message,
+                                uint8_t *output, size_t capacity, size_t *length)
+{
+    if (message == NULL || !valid_status_reply(message)) return fail(EINVAL);
+    return encode_with(write_status_reply, message, output, capacity, length);
+}
+
+int message_decode_status_reply(const uint8_t *payload, size_t length,
+                                struct status_reply_message *message)
+{
+    if ((payload == NULL && length != 0) || message == NULL) return fail(EINVAL);
+    struct reader reader = {payload, length, false};
+    struct status_reply_message decoded = {0};
+    get_str(&reader, decoded.owner, CLUSTER_MAX_USERNAME_BYTES);
+    decoded.state = get_u8(&reader);
+    decoded.worker_id = get_u32(&reader);
+    decoded.attempt = get_u32(&reader);
+    decoded.priority = get_u8(&reader);
+    decoded.effective_priority = get_u8(&reader);
+    get_job_spec(&reader, &decoded.spec);
+    get_telemetry(&reader, &decoded.telemetry);
+    decoded.checkpoint_number = get_u64(&reader);
+    decoded.checkpoint_size = get_u32(&reader);
+    decoded.checkpoint_age_ms = get_u64(&reader);
+    get_str(&reader, decoded.detail, CLUSTER_MAX_DIAGNOSTIC_BYTES);
+    if (!reader_finished(&reader) || !valid_status_reply(&decoded)) return fail(EPROTO);
+    *message = decoded;
+    return 0;
+}
+
+/* ---- LOGS ---------------------------------------------------------------- */
+
+static void write_logs(struct writer *writer, const void *record)
+{
+    const struct logs_message *message = record;
+    put_u8(writer, message->follow ? 1 : 0);
+}
+
+int message_encode_logs(const struct logs_message *message,
+                        uint8_t *output, size_t capacity, size_t *length)
+{
+    if (message == NULL) return fail(EINVAL);
+    return encode_with(write_logs, message, output, capacity, length);
+}
+
+int message_decode_logs(const uint8_t *payload, size_t length, struct logs_message *message)
+{
+    if ((payload == NULL && length != 0) || message == NULL) return fail(EINVAL);
+    struct reader reader = {payload, length, false};
+    struct logs_message decoded;
+    decoded.follow = get_bool(&reader);
+    if (!reader_finished(&reader)) return fail(EPROTO);
+    *message = decoded;
+    return 0;
+}
+
+/* ---- LOG_DATA ------------------------------------------------------------ */
+
+static void write_output_chunk(struct writer *writer, const void *record)
+{
+    const struct output_chunk_message *message = record;
+    put_u64(writer, message->offset);
+    put_data(writer, message->data, message->data_length);
+}
+
+static int encode_output_chunk(const struct output_chunk_message *message,
+                               uint8_t *output, size_t capacity, size_t *length)
+{
+    if (message == NULL || !valid_chunk(message->offset, message->data, message->data_length)) {
+        return fail(EINVAL);
+    }
+    return encode_with(write_output_chunk, message, output, capacity, length);
+}
+
+static int decode_output_chunk(const uint8_t *payload, size_t length,
+                               struct output_chunk_message *message)
+{
+    if ((payload == NULL && length != 0) || message == NULL) return fail(EINVAL);
+    struct reader reader = {payload, length, false};
+    struct output_chunk_message decoded;
+    decoded.offset = get_u64(&reader);
+    decoded.data = get_data(&reader, &decoded.data_length);
+    if (!reader_finished(&reader) ||
+        !valid_chunk(decoded.offset, decoded.data, decoded.data_length)) return fail(EPROTO);
+    *message = decoded;
+    return 0;
+}
+
+int message_encode_log_data(const struct output_chunk_message *message,
+                            uint8_t *output, size_t capacity, size_t *length)
+{
+    return encode_output_chunk(message, output, capacity, length);
+}
+
+int message_decode_log_data(const uint8_t *payload, size_t length,
+                            struct output_chunk_message *message)
+{
+    return decode_output_chunk(payload, length, message);
+}
+
+/* ---- EVENT --------------------------------------------------------------- */
+
+static bool valid_event(const struct event_message *message)
+{
+    if (!valid_text(message->detail, CLUSTER_MAX_DIAGNOSTIC_BYTES)) return false;
+    switch (message->event_kind) {
+    case EVENT_JOB_STATE:
+        return valid_assigned_worker(message->worker_id) && message->template_id == 0 &&
+               (message->old_state == 0 || valid_job_state(message->old_state)) &&
+               valid_job_state(message->new_state);
+    case EVENT_WORKER_STATE:
+        return message->worker_id >= CLUSTER_FIRST_WORKER_ID && message->template_id == 0 &&
+               (message->old_state == 0 || valid_worker_state(message->old_state)) &&
+               valid_worker_state(message->new_state);
+    case EVENT_CRON_INJECTED:
+        return message->worker_id == 0 && message->template_id > 0 &&
+               message->old_state == 0 && message->new_state == 0;
+    default:
+        return false;
+    }
+}
+
+static void write_event(struct writer *writer, const void *record)
+{
+    const struct event_message *message = record;
+    put_u8(writer, message->event_kind);
+    put_u32(writer, message->worker_id);
+    put_u8(writer, message->old_state);
+    put_u8(writer, message->new_state);
+    put_u32(writer, message->template_id);
+    put_str(writer, message->detail);
+}
+
+int message_encode_event(const struct event_message *message,
+                         uint8_t *output, size_t capacity, size_t *length)
+{
+    if (message == NULL || !valid_event(message)) return fail(EINVAL);
+    return encode_with(write_event, message, output, capacity, length);
+}
+
+int message_decode_event(const uint8_t *payload, size_t length, struct event_message *message)
+{
+    if ((payload == NULL && length != 0) || message == NULL) return fail(EINVAL);
+    struct reader reader = {payload, length, false};
+    struct event_message decoded = {0};
+    decoded.event_kind = get_u8(&reader);
+    decoded.worker_id = get_u32(&reader);
+    decoded.old_state = get_u8(&reader);
+    decoded.new_state = get_u8(&reader);
+    decoded.template_id = get_u32(&reader);
+    get_str(&reader, decoded.detail, CLUSTER_MAX_DIAGNOSTIC_BYTES);
+    if (!reader_finished(&reader) || !valid_event(&decoded)) return fail(EPROTO);
     *message = decoded;
     return 0;
 }

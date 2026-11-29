@@ -201,6 +201,23 @@ check connection roles, feature negotiation, and greeting order. For example,
 a worker must reject a WELCOME with client ID 0 even though that payload is
 valid for a client connection.
 
+The Milestone 1 client/scheduler payloads in section 7 (SUBMIT through EVENT)
+use the same header, return conventions, and validation, with these additions:
+
+- JobSpec always uses its full wire layout, but the codec rejects nondefault
+  later fields (preemptible, group, cron interval, dependencies) until a later
+  milestone supports them. Decoded specs never own dependency memory.
+- LOG_DATA data is 1..60,000 bytes and may hold
+  any byte values. Decoders do not copy it: the decoded pointer borrows the
+  frame payload, so a handler copies whatever it keeps. offset + length must
+  not overflow `u64`.
+- Empty-payload frames (NODES and STATUS) are
+  checked with `message_decode_empty()`. The connection passes a NULL payload
+  for them; every decoder treats a NULL, zero-length payload as malformed data
+  rather than a bad argument.
+- Codecs check fields that a single payload can prove. Header job/run IDs,
+  ownership, current job state, and message order remain application checks.
+
 The client's first frame is `CLIENT_LOGIN`, containing its username. A valid
 username matches `[A-Za-z0-9_.-]{1,31}`. The scheduler returns `WELCOME` before
 accepting commands. The worker's first frame is `WORKER_REGISTER`; its `WELCOME`
