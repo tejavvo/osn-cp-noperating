@@ -39,5 +39,7 @@ void server_wake(struct server *server);
 /* Thread-safe counters, mainly for tests. */
 uint64_t server_passes(struct server *server);
 unsigned server_connections(struct server *server);
+/* The worker's enum worker_state, or 0 for an ID never assigned. */
+int server_worker_state(struct server *server, uint32_t id);
 
 #endif

@@ -6,6 +6,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <signal.h>
@@ -114,9 +115,9 @@ static void send_frame(int fd, uint16_t type, uint32_t request, const uint8_t *p
           (ssize_t)(CLUSTER_HEADER_BYTES + length));
 }
 
-static void send_register(int fd, uint32_t request)
+static void send_register(int fd, uint32_t request, uint32_t features)
 {
-    struct worker_register_message hello = {{4, 2048, 0}, FEATURE_CORE};
+    struct worker_register_message hello = {{4, 2048, 1}, features};
     uint8_t payload[CLUSTER_WORKER_REGISTER_BYTES];
     size_t length;
 
@@ -125,9 +126,9 @@ static void send_register(int fd, uint32_t request)
     send_frame(fd, MSG_WORKER_REGISTER, request, payload, length);
 }
 
-static void send_login(int fd, uint32_t request, const char *username)
+static void send_login(int fd, uint32_t request, const char *username, uint32_t features)
 {
-    struct client_login_message login = {"", FEATURE_CORE};
+    struct client_login_message login = {"", features};
     uint8_t payload[CLUSTER_CLIENT_LOGIN_MAX_BYTES];
     size_t length;
 
@@ -150,20 +151,54 @@ static int read_all(int fd, uint8_t *data, size_t length)
     return 0;
 }
 
+/* Read one frame that must be a type reply to request; returns its length. */
+static long read_reply(int fd, uint16_t type, uint32_t request, uint8_t *payload,
+                       size_t capacity)
+{
+    uint8_t raw[CLUSTER_HEADER_BYTES];
+    struct frame_header header;
+
+    if (read_all(fd, raw, sizeof(raw)) < 0 || protocol_decode_header(raw, &header) < 0 ||
+        header.type != type || header.request_id != request || header.run_id != 0 ||
+        header.payload_length > capacity || read_all(fd, payload, header.payload_length) < 0)
+        return -1;
+    return (long)header.payload_length;
+}
+
 /* Read one END frame; returns its status, or -1. */
 static int read_end(int fd, uint32_t request)
 {
-    uint8_t raw[CLUSTER_HEADER_BYTES], payload[CLUSTER_END_MAX_BYTES];
-    struct frame_header header;
+    uint8_t payload[CLUSTER_END_MAX_BYTES];
     struct end_message end;
+    long length = read_reply(fd, MSG_END, request, payload, sizeof(payload));
 
-    if (read_all(fd, raw, sizeof(raw)) < 0 || protocol_decode_header(raw, &header) < 0 ||
-        header.type != MSG_END || header.request_id != request || header.run_id != 0 ||
-        header.payload_length > sizeof(payload) ||
-        read_all(fd, payload, header.payload_length) < 0 ||
-        message_decode_end(payload, header.payload_length, &end) < 0)
+    if (length < 0 || message_decode_end(payload, (size_t)length, &end) < 0)
         return -1;
     return end.status;
+}
+
+/* WELCOME with the expected features, then END OK. Returns the worker ID or -1. */
+static long read_welcome(int fd, uint32_t request, uint32_t features)
+{
+    uint8_t payload[CLUSTER_WELCOME_BYTES];
+    struct welcome_message welcome;
+    long length = read_reply(fd, MSG_WELCOME, request, payload, sizeof(payload));
+
+    if (length < 0 || message_decode_welcome(payload, (size_t)length, &welcome) < 0 ||
+        welcome.features != features || welcome.heartbeat_ms != CLUSTER_HEARTBEAT_MS ||
+        read_end(fd, request) != STATUS_OK)
+        return -1;
+    return (long)welcome.worker_id;
+}
+
+/* Wait up to 3 s for worker id to reach state. */
+static bool worker_becomes(struct server *server, uint32_t id, int state)
+{
+    for (uint64_t end = now_ms() + 3000; now_ms() < end; sleep_ms(5)) {
+        if (server_worker_state(server, id) == state)
+            return true;
+    }
+    return false;
 }
 
 /* True when the server has closed fd (EOF, not a timeout). */
@@ -213,21 +248,17 @@ static void test_first_frame_rules(void)
     CHECK(closed_by_server(fd));
     close(fd);
 
-    /* Greetings are answered (not yet supported) and the connection stays. */
+    /* A login gets WELCOME (no worker ID) then END OK; greeting twice is refused. */
     fd = dial(running.server);
-    send_login(fd, 7, "lordz");
-    CHECK(read_end(fd, 7) == STATUS_UNSUPPORTED);
-    send_login(fd, 8, "lordz");
-    CHECK(read_end(fd, 8) == STATUS_UNSUPPORTED);
+    send_login(fd, 7, "lordz", FEATURE_CORE);
+    CHECK(read_welcome(fd, 7, FEATURE_CORE) == 0);
+    send_login(fd, 8, "lordz", FEATURE_CORE);
+    CHECK(read_end(fd, 8) == STATUS_BAD_STATE);
     CHECK(connections_become(running.server, 1)); /* The two closed ones are gone. */
     close(fd);
 
-    /* A worker's registration is a valid first frame too. */
-    fd = dial(running.server);
-    send_register(fd, 3);
-    CHECK(read_end(fd, 3) == STATUS_UNSUPPORTED);
-
     /* Hanging up halfway through a frame only affects that connection. */
+    fd = dial(running.server);
     send_frame(fd, MSG_CLIENT_LOGIN, 9, NULL, 0);
     close(fd);
     CHECK(connections_become(running.server, 0));
@@ -244,9 +275,9 @@ static void test_many_connections(void)
     for (int i = 0; i < PEERS; i++)
         fds[i] = dial(running.server);
     for (int i = 0; i < PEERS; i++)
-        send_login(fds[i], (uint32_t)i + 1, "kg");
+        send_login(fds[i], (uint32_t)i + 1, "kg", FEATURE_CORE); /* Same name is fine. */
     for (int i = 0; i < PEERS; i++)
-        CHECK(read_end(fds[i], (uint32_t)i + 1) == STATUS_UNSUPPORTED);
+        CHECK(read_welcome(fds[i], (uint32_t)i + 1, FEATURE_CORE) == 0);
     CHECK(connections_become(running.server, PEERS));
     for (int i = 0; i < PEERS; i += 2)
         close(fds[i]);
@@ -258,6 +289,121 @@ static void test_many_connections(void)
         CHECK(closed_by_server(fds[i]));
         close(fds[i]);
     }
+}
+
+static void test_registration(void)
+{
+    struct running running;
+    int a, b, c, d;
+
+    uint64_t passes;
+
+    start(&running, SCHEDULING_FIFO);
+    a = dial(running.server);
+    b = dial(running.server);
+    c = dial(running.server);
+    /* Register just after a tick; the new worker must trigger its own pass. */
+    passes = server_passes(running.server);
+    while (server_passes(running.server) == passes)
+        sleep_ms(1);
+    passes = server_passes(running.server);
+    send_register(a, 1, FEATURE_CORE);
+    CHECK(read_welcome(a, 1, FEATURE_CORE) == 1001);
+    for (uint64_t end = now_ms() + 400; now_ms() < end; sleep_ms(2)) {
+        if (server_passes(running.server) > passes)
+            break;
+    }
+    CHECK(server_passes(running.server) > passes);
+    /* A worker offering every feature gets only what Milestone 1 supports. */
+    send_register(b, 2, FEATURE_CORE | FEATURE_RESILIENCE | FEATURE_ADVANCED |
+                            FEATURE_CHECKPOINTS);
+    CHECK(read_welcome(b, 2, FEATURE_CORE) == 1002);
+    send_register(c, 3, FEATURE_CORE | FEATURE_RESILIENCE);
+    CHECK(read_welcome(c, 3, FEATURE_CORE) == 1003);
+    CHECK(server_worker_state(running.server, 1002) == WORKER_ALIVE);
+
+    /* A lost worker is DEAD; its ID is never handed out again. */
+    close(b);
+    CHECK(worker_becomes(running.server, 1002, WORKER_DEAD));
+    CHECK(server_worker_state(running.server, 1001) == WORKER_ALIVE);
+    CHECK(server_worker_state(running.server, 1003) == WORKER_ALIVE);
+    d = dial(running.server);
+    send_register(d, 4, FEATURE_CORE);
+    CHECK(read_welcome(d, 4, FEATURE_CORE) == 1004);
+    CHECK(server_worker_state(running.server, 1005) == 0);
+    CHECK(server_worker_state(running.server, 1000) == 0);
+
+    /* A client offering more features also gets CORE only. */
+    close(d);
+    d = dial(running.server);
+    send_login(d, 5, "mdot", FEATURE_CORE | FEATURE_RESILIENCE | FEATURE_ADVANCED);
+    CHECK(read_welcome(d, 5, FEATURE_CORE) == 0);
+    close(a);
+    close(c);
+    close(d);
+    CHECK(connections_become(running.server, 0));
+    CHECK(server_worker_state(running.server, 1001) == WORKER_DEAD);
+    CHECK(finish(&running) == 0);
+}
+
+/* Each role may send only its own messages; the connection stays open. */
+static void test_roles(void)
+{
+    static const uint8_t bad_name[] = {0, 0, 0, 3, 'a', ' ', 'b', 0, 0, 0, 1};
+    static const uint8_t no_cores[] = {0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1};
+    static const uint8_t trailing[] = {0, 0, 0, 1, 'k', 0, 0, 0, 1, 9};
+    struct running running;
+    int client, worker, fd;
+
+    start(&running, SCHEDULING_PRIORITY);
+    client = dial(running.server);
+    send_login(client, 1, "legz", FEATURE_CORE);
+    CHECK(read_welcome(client, 1, FEATURE_CORE) == 0);
+    send_frame(client, MSG_SUBMIT, 2, NULL, 0);
+    CHECK(read_end(client, 2) == STATUS_UNSUPPORTED); /* Comes with the next commit. */
+    send_frame(client, MSG_CANCEL, 3, NULL, 0);
+    CHECK(read_end(client, 3) == STATUS_UNSUPPORTED); /* Later milestone. */
+    send_frame(client, MSG_JOB_STARTED, 4, NULL, 0);
+    CHECK(read_end(client, 4) == STATUS_BAD_STATE);   /* A worker's message. */
+    send_frame(client, MSG_WELCOME, 5, NULL, 0);
+    CHECK(read_end(client, 5) == STATUS_BAD_STATE);   /* The scheduler's own. */
+    send_register(client, 6, FEATURE_CORE);
+    CHECK(read_end(client, 6) == STATUS_BAD_STATE);
+    send_frame(client, 999, 7, NULL, 0);
+    CHECK(read_end(client, 7) == STATUS_UNSUPPORTED);
+
+    worker = dial(running.server);
+    send_register(worker, 1, FEATURE_CORE);
+    CHECK(read_welcome(worker, 1, FEATURE_CORE) == 1001);
+    /* Reports get no END; the next request's END proves they were skipped. */
+    send_frame(worker, MSG_HEARTBEAT, 0, NULL, 0);
+    send_frame(worker, MSG_JOB_STARTED, 0, NULL, 0);
+    send_frame(worker, MSG_NODES, 8, NULL, 0);
+    CHECK(read_end(worker, 8) == STATUS_BAD_STATE);
+    send_login(worker, 9, "kg", FEATURE_CORE);
+    CHECK(read_end(worker, 9) == STATUS_BAD_STATE);
+    send_frame(worker, MSG_CANCEL, 10, NULL, 0); /* Known, but a client's. */
+    CHECK(read_end(worker, 10) == STATUS_BAD_STATE);
+    CHECK(server_worker_state(running.server, 1001) == WORKER_ALIVE);
+    CHECK(connections_become(running.server, 2));
+
+    /* Malformed greetings close the connection without registering anything. */
+    fd = dial(running.server);
+    send_frame(fd, MSG_CLIENT_LOGIN, 1, bad_name, sizeof(bad_name));
+    CHECK(closed_by_server(fd));
+    close(fd);
+    fd = dial(running.server);
+    send_frame(fd, MSG_CLIENT_LOGIN, 1, trailing, sizeof(trailing));
+    CHECK(closed_by_server(fd));
+    close(fd);
+    fd = dial(running.server);
+    send_frame(fd, MSG_WORKER_REGISTER, 1, no_cores, sizeof(no_cores));
+    CHECK(closed_by_server(fd));
+    close(fd);
+    CHECK(server_worker_state(running.server, 1002) == 0);
+    close(client);
+    close(worker);
+    CHECK(finish(&running) == 0);
 }
 
 static void test_create_and_stop(void)
@@ -290,12 +436,20 @@ static void test_create_and_stop(void)
 
 int main(void)
 {
+    int saved_stdout = dup(STDOUT_FILENO), quiet = open("/dev/null", O_WRONLY);
+
     signal(SIGPIPE, SIG_IGN); /* Tests write to sockets the server closed. */
     alarm(60);
+    if (quiet >= 0)
+        dup2(quiet, STDOUT_FILENO); /* Hide the scheduler's own log lines. */
     test_ticks_and_wake();
     test_first_frame_rules();
     test_many_connections();
+    test_registration();
+    test_roles();
     test_create_and_stop();
+    fflush(stdout);
+    dup2(saved_stdout, STDOUT_FILENO);
     if (failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", failures);
         return EXIT_FAILURE;

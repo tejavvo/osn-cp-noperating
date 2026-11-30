@@ -56,6 +56,7 @@ int main(int argc, char **argv)
     }
     printf("[SCHEDULER] Started on port %u. Algorithm: %s\n", (unsigned)server_port(server),
            algorithm == SCHEDULING_FIFO ? "FIFO" : "PRIORITY");
+    puts("[SCHEDULER] Listening for incoming connections...");
     fflush(stdout);
     status = server_run(server) == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
     server_destroy(server);

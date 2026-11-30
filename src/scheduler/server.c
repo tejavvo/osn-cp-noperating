@@ -27,14 +27,19 @@
 
 #define LISTEN_BACKLOG 64
 #define MAX_DECISIONS 64 /* Per pass; the rest go in the next pass. */
+#define SCHEDULER_FEATURES FEATURE_CORE /* Milestone 1 only. */
 
 enum peer_role { PEER_UNKNOWN, PEER_CLIENT, PEER_WORKER };
 
-/* One accepted connection. Linked into the server while its thread runs. */
+/* One accepted connection. Linked into the server while its thread runs.
+ * role, username and worker are set once, at greeting, under the state lock.
+ */
 struct peer {
     struct server *server;
     struct session *session;
     enum peer_role role;
+    char username[CLUSTER_MAX_USERNAME_BYTES + 1u];
+    struct worker *worker;
     struct peer *next;
 };
 
@@ -82,13 +87,27 @@ static uint64_t monotonic_ms(void)
     return (uint64_t)now.tv_sec * 1000u + (uint64_t)now.tv_nsec / 1000000u;
 }
 
-/* END for request, with the same request and job IDs (PROTOCOL.md 7). */
+/* Lock-held version of server_wake(). */
+static void wake_locked(struct server *server)
+{
+    server->wake_requested = true;
+    pthread_cond_signal(&server->wake);
+}
+
+/* A reply to request: same request and job IDs, run ID 0 (PROTOCOL.md 7). */
+static int send_reply(struct session *session, const struct frame_header *request,
+                      uint16_t type, const uint8_t *payload, size_t length)
+{
+    struct frame_header header = {CLUSTER_TCP_MAGIC, CLUSTER_PROTOCOL_VERSION, type,
+                                  (uint32_t)length, request->request_id, request->job_id, 0};
+
+    return session_post(session, &header, payload);
+}
+
 static int send_end(struct session *session, const struct frame_header *request,
                     uint16_t status, const char *detail)
 {
     struct end_message end;
-    struct frame_header header = {CLUSTER_TCP_MAGIC, CLUSTER_PROTOCOL_VERSION, MSG_END,
-                                  0, request->request_id, request->job_id, 0};
     uint8_t payload[CLUSTER_END_MAX_BYTES];
     size_t length;
 
@@ -96,8 +115,96 @@ static int send_end(struct session *session, const struct frame_header *request,
     snprintf(end.detail, sizeof(end.detail), "%s", detail);
     if (message_encode_end(&end, payload, sizeof(payload), &length) < 0)
         return -1;
-    header.payload_length = (uint32_t)length;
-    return session_post(session, &header, payload);
+    return send_reply(session, request, MSG_END, payload, length);
+}
+
+/* WELCOME then END OK; the greeting's whole response sequence. */
+static int send_welcome(struct session *session, const struct frame_header *request,
+                        uint32_t worker_id, uint32_t features)
+{
+    struct welcome_message welcome = {worker_id, features, CLUSTER_HEARTBEAT_MS};
+    uint8_t payload[CLUSTER_WELCOME_BYTES];
+    size_t length;
+
+    if (message_encode_welcome(&welcome, payload, sizeof(payload), &length) < 0 ||
+        send_reply(session, request, MSG_WELCOME, payload, length) < 0)
+        return -1;
+    return send_end(session, request, STATUS_OK, "");
+}
+
+enum sender { FROM_CLIENT, FROM_WORKER, FROM_SCHEDULER, FROM_NOBODY };
+
+/* Who may send each message type (PROTOCOL.md 7). */
+static enum sender sender_of(uint16_t type)
+{
+    switch (type) {
+    case MSG_CLIENT_LOGIN: case MSG_SUBMIT: case MSG_NODES: case MSG_STATUS: case MSG_LOGS:
+    case MSG_CANCEL: case MSG_LOG_UNFOLLOW: case MSG_CRONS: case MSG_CANCEL_CRON:
+    case MSG_MIGRATE:
+        return FROM_CLIENT;
+    case MSG_WORKER_REGISTER: case MSG_JOB_READY: case MSG_JOB_STARTED: case MSG_JOB_OUTPUT:
+    case MSG_JOB_FINISHED: case MSG_JOB_REJECTED: case MSG_HEARTBEAT: case MSG_JOB_TELEMETRY:
+    case MSG_WORKER_DRAIN: case MSG_WORKER_DRAINED: case MSG_CACHE_BEGIN: case MSG_CACHE_ITEM:
+    case MSG_CACHE_END: case MSG_CACHE_MISS: case MSG_CHECKPOINT:
+        return FROM_WORKER;
+    case MSG_WELCOME: case MSG_END: case MSG_SUBMIT_REPLY: case MSG_NODE_ITEM:
+    case MSG_STATUS_REPLY: case MSG_LOG_DATA: case MSG_EVENT: case MSG_JOB_PREPARE:
+    case MSG_FILE_BEGIN: case MSG_FILE_CHUNK: case MSG_FILE_END: case MSG_JOB_START:
+    case MSG_JOB_STOP: case MSG_LOG_CAUGHT_UP: case MSG_CRON_ITEM:
+        return FROM_SCHEDULER;
+    default:
+        return FROM_NOBODY;
+    }
+}
+
+static int handle_login(struct peer *peer, const struct frame_header *header,
+                        const uint8_t *payload)
+{
+    struct server *server = peer->server;
+    struct client_login_message login;
+    int result;
+
+    if (message_decode_client_login(payload, header->payload_length, &login) < 0)
+        return -1; /* Malformed: close (PROTOCOL.md 3). */
+    pthread_mutex_lock(&server->lock);
+    peer->role = PEER_CLIENT;
+    memcpy(peer->username, login.username, sizeof(peer->username));
+    result = send_welcome(peer->session, header, 0, login.features & SCHEDULER_FEATURES);
+    pthread_mutex_unlock(&server->lock);
+    server_log("[SCHEDULER] User %s logged in.", login.username);
+    return result;
+}
+
+static int handle_register(struct peer *peer, const struct frame_header *header,
+                           const uint8_t *payload)
+{
+    struct server *server = peer->server;
+    struct worker_register_message hello;
+    uint32_t features;
+    struct worker *worker;
+    int result;
+
+    if (message_decode_worker_register(payload, header->payload_length, &hello) < 0)
+        return -1;
+    features = hello.features & SCHEDULER_FEATURES;
+    pthread_mutex_lock(&server->lock);
+    worker = worker_table_add(server->workers, &hello.capacity, features, peer);
+    if (worker == NULL) {
+        pthread_mutex_unlock(&server->lock);
+        server_log("[SCHEDULER] Cannot register a worker: %s.", strerror(errno));
+        return send_end(peer->session, header, STATUS_INTERNAL_ERROR,
+                        "Cannot register the worker.");
+    }
+    peer->role = PEER_WORKER;
+    peer->worker = worker;
+    /* Post WELCOME before unlocking so no dispatch can overtake it. */
+    result = send_welcome(peer->session, header, worker->id, features);
+    wake_locked(server); /* A worker became available (4A). */
+    pthread_mutex_unlock(&server->lock);
+    server_log("[SCHEDULER] Worker %u connected. Cores: %u, RAM: %uMB, GPU: %u",
+               (unsigned)worker->id, (unsigned)hello.capacity.cores,
+               (unsigned)hello.capacity.ram_mb, (unsigned)hello.capacity.gpu);
+    return result;
 }
 
 static int handle_frame(struct session *session, const struct frame_header *header,
@@ -105,16 +212,28 @@ static int handle_frame(struct session *session, const struct frame_header *head
 {
     struct peer *peer = context;
     enum peer_role role;
+    enum sender sender = sender_of(header->type);
 
-    (void)payload;
     pthread_mutex_lock(&peer->server->lock);
     role = peer->role;
     pthread_mutex_unlock(&peer->server->lock);
-    if (role == PEER_UNKNOWN && header->type != MSG_CLIENT_LOGIN &&
-        header->type != MSG_WORKER_REGISTER)
+    if (role == PEER_UNKNOWN) {
+        if (header->type == MSG_CLIENT_LOGIN)
+            return handle_login(peer, header, payload);
+        if (header->type == MSG_WORKER_REGISTER)
+            return handle_register(peer, header, payload);
         return -1; /* Must greet first; closing it is logged once, in serve_peer(). */
-    /* Valid but not handled yet: greetings and commands come in later commits. */
-    return send_end(session, header, STATUS_UNSUPPORTED, "Not supported yet.") < 0 ? -1 : 0;
+    }
+    if (sender == FROM_NOBODY)
+        return send_end(session, header, STATUS_UNSUPPORTED, "Unknown message type.");
+    if (header->type == MSG_CLIENT_LOGIN || header->type == MSG_WORKER_REGISTER ||
+        sender != (role == PEER_CLIENT ? FROM_CLIENT : FROM_WORKER))
+        return send_end(session, header, STATUS_BAD_STATE,
+                        "Message not allowed on this connection.");
+    if (role == PEER_WORKER)
+        return 0; /* Execution reports are applied by the dispatch commits. */
+    /* Client commands come in the next commit; later milestones stay here. */
+    return send_end(session, header, STATUS_UNSUPPORTED, "Not supported yet.");
 }
 
 static void unlink_peer(struct server *server, struct peer *peer)
@@ -142,8 +261,16 @@ static void *serve_peer(void *argument)
     else if (end == SESSION_END_OVERFLOW)
         server_log("[SCHEDULER] Dropped a connection that stopped reading.");
     pthread_mutex_lock(&server->lock);
+    if (peer->worker != NULL) {
+        peer->worker->state = WORKER_DEAD; /* Never reused; a returning worker gets a new ID. */
+        peer->worker->connection = NULL;
+    }
     unlink_peer(server, peer); /* After this, server may be destroyed. */
     pthread_mutex_unlock(&server->lock);
+    if (peer->worker != NULL)
+        server_log("[SCHEDULER] Worker %u -> DEAD (connection lost)", (unsigned)peer->worker->id);
+    else if (peer->role == PEER_CLIENT)
+        server_log("[SCHEDULER] User %s disconnected.", peer->username);
     session_destroy(peer->session);
     free(peer);
     return NULL;
@@ -422,6 +549,18 @@ uint64_t server_passes(struct server *server)
     passes = server->passes;
     pthread_mutex_unlock(&server->lock);
     return passes;
+}
+
+int server_worker_state(struct server *server, uint32_t id)
+{
+    struct worker *worker;
+    int state;
+
+    pthread_mutex_lock(&server->lock);
+    worker = worker_table_find(server->workers, id);
+    state = worker == NULL ? 0 : (int)worker->state;
+    pthread_mutex_unlock(&server->lock);
+    return state;
 }
 
 unsigned server_connections(struct server *server)
