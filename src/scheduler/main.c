@@ -1,5 +1,8 @@
 #include "common/cli.h"
 #include "common/protocol.h"
+#include "scheduler/server.h"
+
+#include <errno.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +19,8 @@ int main(int argc, char **argv)
     uint16_t port;
     uint16_t discovery_port = CLUSTER_DEFAULT_DISCOVERY_PORT;
     enum scheduling_algorithm algorithm;
+    struct server *server;
+    int status;
 
     if (argc != 3 && argc != 5) {
         usage(argv[0]);
@@ -42,9 +47,17 @@ int main(int argc, char **argv)
         return EXIT_FAILURE;
     }
 
-    printf("[SCHEDULER] Configuration: TCP port %u, algorithm %s, discovery port %u.\n",
-           (unsigned)port, algorithm == SCHEDULING_FIFO ? "FIFO" : "PRIORITY",
-           (unsigned)discovery_port);
-    puts("[SCHEDULER] Configuration validated. Networking is not implemented yet.");
-    return EXIT_SUCCESS;
+    (void)discovery_port; /* The discovery responder is not wired in yet. */
+    server = server_create(port, algorithm);
+    if (server == NULL) {
+        fprintf(stderr, "[SCHEDULER] Cannot listen on port %u: %s\n", (unsigned)port,
+                strerror(errno));
+        return EXIT_FAILURE;
+    }
+    printf("[SCHEDULER] Started on port %u. Algorithm: %s\n", (unsigned)server_port(server),
+           algorithm == SCHEDULING_FIFO ? "FIFO" : "PRIORITY");
+    fflush(stdout);
+    status = server_run(server) == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+    server_destroy(server);
+    return status;
 }
